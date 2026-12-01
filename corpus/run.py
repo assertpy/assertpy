@@ -55,11 +55,11 @@ _STRICT = {"mypy": ("mypy", "--strict", "--cache-dir", "{cache}/mypy", ".")}
 _TOOLS_BY_NAME = {
     "mypy": "mypy>=2.3,<3",
     "pyright": "pyright>=1.1.411,<2",
-    "ty": "ty>=0.0.71,<0.1",
+    "ty": "ty>=1.0.0,<2",
 }
-_TOOLS = ("pytest>=9.1,<10", "packaging>=24,<26")
+_TOOLS = ("pytest>=9.1,<10", "packaging>=24,<27")
 # the one tool the inventory itself needs, kept separate because the baseline install gets only this
-_INSTRUMENT = "packaging>=24,<26"
+_INSTRUMENT = "packaging>=24,<27"
 _RECORDED = frozenset({"pytest", "packaging"})
 
 

@@ -100,7 +100,7 @@ dev = [
     # real worker processes instead of a fake node
     "pytest-xdist>=3.8.0",
     "ruff>=0.16.8",
-    "ty>=0.0.104",
+    "ty>=1.0.0",
     "typing_extensions>=4.0",
 ]
 docs = [
@@ -124,7 +124,9 @@ integrations = [
     "requests>=2.32.2",
     # below 0.46 its test client reaches `asyncio.iscoroutinefunction`, deprecated in 3.14, and our
     # `-W error` turns that into a failure
-    "starlette>=0.46",
+    "starlette>=0.46; python_version < '3.15'",
+    # On Python 3.15 the floor resolves anyio 4.16, whose deprecated BlockingPortal alias TestClient used before 1.7.
+    "starlette>=1.7.0; python_version >= '3.15'",
 ]
 typecheck = [
     "django-stubs>=5.0",
