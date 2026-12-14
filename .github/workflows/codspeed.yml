@@ -36,7 +36,7 @@ jobs:
       # and a change there shifts every benchmark at once. 3.14 is the release the rest of CI already
       # standardises on; a beta is the wrong choice here, since every beta build moves the numbers.
       - name: Install uv
-        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           python-version: "3.14"
 
