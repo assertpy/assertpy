@@ -18,6 +18,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 from _pytest._code.code import TerminalRepr
 from _pytest._io import TerminalWriter
+from _pytest.config import get_config
 from _pytest.config.argparsing import Parser
 from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
@@ -2501,10 +2502,13 @@ class TestSnapshotOrphans:
         snapshot_module._prune_sub_key_orphans([(snapname, "30")])
         assert_that(locked).is_equal_to([snapname])
 
-    @pytest.mark.parametrize("flag", ["--lf", "--ff", "--ignore=other", "--ignore-glob=test_*.py", "tests"])
-    def test_selection_is_read_from_pytests_own_options(self, pytestconfig, flag):
-        options = pytestconfig._parser.parse([flag])
-        assert_that(_is_full_run(SimpleNamespace(option=options))).is_false()
+    @pytest.mark.parametrize(
+        "flag", [None, "--lf", "--ff", "--ignore=other", "--ignore-glob=test_*.py", "--deselect=test_user.py", "tests"]
+    )
+    def test_selection_is_read_from_pytests_own_options(self, flag):
+        # The sdist runner disables cacheprovider, which registers --lf and --ff.
+        options = get_config()._parser.parse([] if flag is None else [flag])
+        assert_that(_is_full_run(SimpleNamespace(option=options))).is_equal_to(flag is None)
 
     def test_is_full_run_variants(self):
         def config(**opt):

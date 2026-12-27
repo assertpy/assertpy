@@ -685,6 +685,23 @@ class _Included:
             return _Included.from_specs(paths) if paths else None
         return lookup(self.children, key)[1] if self.children else None
 
+    def _queue_matches(
+        self, fields: MappingLike, opposite: MappingLike | None, pending: list[tuple[object, object, _Included]]
+    ) -> None:
+        """Push matching paths in reverse so the first missing key follows the row's field order."""
+        for key in reversed(list(fields)):
+            field = fields[key]
+            other_field = _NOT_DEFINED
+            if opposite is not None:
+                if not _spec_matches(key, field, self.names):
+                    continue
+                found, counterpart = lookup(opposite, key)
+                if found:
+                    other_field = counterpart
+            child = self.child_for(key, field, other_field)
+            if child is not None:
+                pending.append((field, other_field, child))
+
     def check(self, value: object, other: object = _NOT_DEFINED) -> type | None:
         """Validate a row, returning its class only if that class alone determines all required names."""
         pending: list[tuple[object, object, _Included]] = [(value, other, self)]
@@ -699,18 +716,7 @@ class _Included:
                 raise IncludeKeysMissingError(fields, selected.names, missing)
             if selected.paths:
                 opposite = _keyed(counterpart, item) if counterpart is not _NOT_DEFINED else None
-                for key in reversed(list(fields)):
-                    field = cast("MappingLike", fields)[key]
-                    other_field = _NOT_DEFINED
-                    if opposite is not None:
-                        if not _spec_matches(key, field, selected.names):
-                            continue
-                        found, opposite_field = lookup(opposite, key)
-                        if found:
-                            other_field = opposite_field
-                    child = selected.child_for(key, field, other_field)
-                    if child is not None:
-                        pending.append((field, other_field, child))
+                selected._queue_matches(fields, opposite, pending)
             elif selected.children:
                 for key, child in reversed(selected.children.items()):
                     pending.append((lookup(fields, key)[1], _NOT_DEFINED, child))

@@ -618,9 +618,9 @@ class HelpersMixin(_MixinBase):
             kept = {} if held_as is dict else TakenApart(held_as, {})
         for key in mapping:  # ty: ignore[not-iterable]  # only ever called on the dict-like branch
             value = mapping[key]  # ty: ignore[not-subscriptable]  # same
-            if ignoring and _spec_matches(key, value, ignores):
-                continue
-            if including and not _spec_matches(key, value, includes):
+            if (ignoring and _spec_matches(key, value, ignores)) or (
+                including and not _spec_matches(key, value, includes)
+            ):
                 continue
             found, counterpart = (False, None) if beside is None else lookup(beside, key)
             nested_ignore = nested_specs(ignores, key, value, counterpart if found else value)
