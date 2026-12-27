@@ -946,7 +946,8 @@ def _openapi_resolve(spec: dict[str, Any], path: str, method: str, status: str |
             )
         segments = [*response_segments, "content", content_type, "schema"]
     pointer = "#/" + "/".join(segment.replace("~", "~0").replace("/", "~1") for segment in segments)
-    return status_key, pointer
+    # The resolver decodes the URI fragment once. A percent escape in an operation name is literal key text.
+    return status_key, pointer.replace("%", "%25")
 
 
 def _validator_over(
@@ -1209,7 +1210,7 @@ class JsonMixin(_MixinBase):
 
         Args:
             spec: a parsed OpenAPI document (dict); loading YAML/JSON is the caller's job.
-            path: the operation's path template, e.g. ``"/orders/{id}"``.
+            path: the operation's path template exactly as written in ``paths``, including any percent escapes.
             method: the HTTP method, e.g. ``"get"`` (case-insensitive).
             status: response status to validate against; defaults to ``200``, then ``201``, then the range
                 ``2XX``, then ``default``.  A status is looked up by its own code, then by its range

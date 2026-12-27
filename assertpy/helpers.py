@@ -29,15 +29,18 @@ from ._engine._compare import (
 from ._engine._diff import _aligned_match_indices, _graphs_differ, _sub_diff_entries, readable, run_nested
 from ._engine._equality import (
     IncludeKeysMissingError,
+    _with_original,
     as_fields,
     carries_callable,
     comparable_fields,
+    comparator_owns,
     fields_pair,
     ignore_specs,
     include_specs,
     key_specs_given,
     mapping_differs,
     mapping_shaped,
+    nested_specs,
     normalize_key_specs,
     supports_subscript,
 )
@@ -215,9 +218,9 @@ def _field_part(key: object, text: str) -> str:
     return f"{_capped(key)}={text}"
 
 
-def _read_by_fields(value: object) -> object:
+def _read_by_fields(value: object, config: _CompareConfig | None = None) -> object:
     """*value* as the mapping a key path reads it through, a snapshot of its keys or its fields, or ``None``."""
-    return keyed_snapshot(value) if mapping_shaped(value, check_values=False) else comparable_fields(value)
+    return keyed_snapshot(value) if mapping_shaped(value, check_values=False) else comparable_fields(value, config)
 
 
 def _keyed_pair(value: object, other: object) -> tuple[MappingLike, MappingLike] | None:
@@ -314,7 +317,7 @@ def _elided_walks(config: _CompareConfig | None) -> tuple[_ElidedWalk, _ElidedWa
     """
     on_path: set[int] = set()
 
-    def _dict_repr(mapping, counterpart):
+    def _dict_repr(mapping, counterpart, reverse=False):
         opener, closer, part_of = _spelling(mapping)
         if id(mapping) in on_path:
             return f"{opener}<circular ref>{closer}"
@@ -328,11 +331,9 @@ def _elided_walks(config: _CompareConfig | None) -> tuple[_ElidedWalk, _ElidedWa
             if not found:
                 part = part_of(key, _safe_repr(value))
             else:
-                decision = (
-                    _node_decision(*keyed_pair(mapping, counterpart, key), config, field=key)
-                    if key in keyed_fields
-                    else _node_decision(value, other_value, config, field=key)
-                )
+                pair = keyed_pair(mapping, counterpart, key) if key in keyed_fields else (value, other_value)
+                actual, expected = (pair[1], pair[0]) if reverse else pair
+                decision = _node_decision(actual, expected, config, field=key)
                 if decision == "equal":
                     pending = True
                     continue
@@ -340,9 +341,9 @@ def _elided_walks(config: _CompareConfig | None) -> tuple[_ElidedWalk, _ElidedWa
                     part = part_of(key, _safe_repr(value))
                 else:  # recurse
                     if (keyed := _keyed_pair(value, other_value)) is not None:
-                        value_repr = yield _dict_repr(*keyed)
+                        value_repr = yield _dict_repr(*keyed, reverse)
                     elif _both_list_like(value, other_value):
-                        value_repr = yield _list_repr(value, other_value)
+                        value_repr = yield _list_repr(value, other_value, reverse)
                     else:
                         value_repr = _safe_repr(value)
                     part = part_of(key, value_repr)
@@ -355,7 +356,7 @@ def _elided_walks(config: _CompareConfig | None) -> tuple[_ElidedWalk, _ElidedWa
         on_path.discard(id(mapping))
         return _joined_parts(parts, opener=opener, closer=closer)
 
-    def _list_repr(seq, counterpart):
+    def _list_repr(seq, counterpart, reverse=False):
         """List counterpart of ``_dict_repr``: collapse equal elements to ``..`` and drill only into
         the differing ones, so a one-element change in a long list reads as ``[.., {.., 'v': 'y'}, ..]``
         instead of dumping the whole list.  Both are walks for `run_nested()`, which sends back each nested
@@ -370,16 +371,17 @@ def _elided_walks(config: _CompareConfig | None) -> tuple[_ElidedWalk, _ElidedWa
                 part = _safe_repr(value)  # extra element beyond the counterpart's length
             else:
                 other_value = counterpart[index]
-                decision = _node_decision(value, other_value, config, field=None)
+                pair = (other_value, value) if reverse else (value, other_value)
+                decision = _node_decision(*pair, config)
                 if decision == "equal":
                     pending = True
                     continue
                 if decision == "leaf":
                     part = _safe_repr(value)
                 elif (keyed := _keyed_pair(value, other_value)) is not None:
-                    part = yield _dict_repr(*keyed)
+                    part = yield _dict_repr(*keyed, reverse)
                 elif _both_list_like(value, other_value):
-                    part = yield _list_repr(value, other_value)
+                    part = yield _list_repr(value, other_value, reverse)
                 else:
                     part = _safe_repr(value)
             if pending:
@@ -552,15 +554,7 @@ class HelpersMixin(_MixinBase):
         except IncludeKeysMissingError as found:
             absent = found
         # reported outside the except block: a failure raised inside carries the signal as its `__context__`
-        keys_suffix = "" if len(absent.includes) == 1 else "s"
-        missing_suffix = "" if len(absent.missing) == 1 else "s"
-        includes_fmt = self._fmt_items(
-            [".".join([str(segment) for segment in key]) if type(key) is tuple else key for key in absent.includes]
-        )
-        self._unmet(
-            f"Expected <{_capped_format(absent.mapping)}> to include key{keys_suffix} {includes_fmt},"
-            f" but did not include key{missing_suffix} {self._fmt_items(absent.missing)}."
-        )
+        self._unmet(absent.message(self._fmt_items))
         # reported: falsy, so no second failure follows it, and `None` so a caller walking items stops there
         return None
 
@@ -580,7 +574,15 @@ class HelpersMixin(_MixinBase):
         return include_specs(include)
 
     def _selected_keys_only(
-        self, mapping: object, ignore: object, include: object, held_as: type = dict, beside: object = None
+        self,
+        mapping: object,
+        ignore: object,
+        include: object,
+        source: object = None,
+        beside: object = None,
+        *,
+        config: _CompareConfig | None = None,
+        expected: bool = False,
     ) -> object:
         """A copy of ``mapping`` holding only the keys the comparison actually looked at.
 
@@ -591,7 +593,7 @@ class HelpersMixin(_MixinBase):
 
         Returns ``mapping`` itself when no filter is set, so the ordinary path allocates nothing.
 
-        *held_as* is the class of the value ``mapping`` was read from.  The copy carries it, as a `TakenApart`,
+        *source* is the value ``mapping`` was read from. The copy carries its class, as a `TakenApart`,
         where it is not a plain dict: copied as one, a dict of a class of its own lost the class ``strict_types``
         had held it apart by, and the diff then had no entry where the comparison failed.
 
@@ -604,6 +606,8 @@ class HelpersMixin(_MixinBase):
             return mapping
         ignores = self._dict_ignore(ignore) if ignoring else []
         includes = self._dict_include(include) if including else []
+        include_paths = self._dict_ignore(include) if including else []
+        held_as = type(source) if source is not None else dict
         # an OrderedDict keeps its type and a TakenApart its class, both part of what was compared
         if isinstance(mapping, TakenApart):
             kept: dict = TakenApart(mapping.kind, {}, mapping.compared_by)
@@ -618,20 +622,30 @@ class HelpersMixin(_MixinBase):
                 continue
             if including and not _spec_matches(key, value, includes):
                 continue
-            nested_ignore = [entry[1:] for entry in ignores if type(entry) is tuple and entry[0] == key] or None
-            nested_include = [
-                entry[1:] for entry in self._dict_ignore(include) if type(entry) is tuple and entry[0] == key
-            ] or None
+            found, counterpart = (False, None) if beside is None else lookup(beside, key)
+            nested_ignore = nested_specs(ignores, key, value, counterpart if found else value)
+            nested_include = nested_specs(include_paths, key, value, counterpart if found else value)
             if nested_ignore or nested_include:
+                if found and comparator_owns(counterpart if expected else value, config, field=key):
+                    kept[key] = value
+                    continue
                 # the snapshot and not the value: recursing into the original would read it a third time
-                kept_value = _read_by_fields(value)
-                found, counterpart = (False, None) if beside is None else lookup(beside, key)
-                other_value = _read_by_fields(counterpart) if found else None
+                kept_value = _read_by_fields(value, config)
+                other_value = _read_by_fields(counterpart, config) if found else None
                 if kept_value is not None and (other_value is not None or not found):
                     value = self._selected_keys_only(
-                        kept_value, nested_ignore, nested_include, type(value), other_value
+                        kept_value,
+                        nested_ignore,
+                        nested_include,
+                        value,
+                        other_value,
+                        config=config,
+                        expected=expected,
                     )
             kept[key] = value
+        if config is not None and config.originals is not None:
+            original = config.operand(mapping if source is None else source)
+            _with_original(kept, original, config.originals)
         return kept
 
     def _failure_views(
@@ -644,13 +658,15 @@ class HelpersMixin(_MixinBase):
         """
         filtered = key_specs_given(ignore) or key_specs_given(include)
         if (keyed := _keyed_pair(val, other)) is not None:
-            reported_val = self._selected_keys_only(keyed[0], ignore, include, beside=keyed[1])
-            reported_other = self._selected_keys_only(keyed[1], ignore, include, beside=keyed[0])
+            reported_val = self._selected_keys_only(keyed[0], ignore, include, beside=keyed[1], config=config)
+            reported_other = self._selected_keys_only(
+                keyed[1], ignore, include, beside=keyed[0], config=config, expected=True
+            )
             val_repr, other_repr = _informative(
                 val,
                 other,
                 run_nested(dict_repr(reported_val, reported_other)),
-                run_nested(dict_repr(reported_other, reported_val)),
+                run_nested(dict_repr(reported_other, reported_val, True)),
                 # a compare config hides no key, so only a key filter keeps the whole values out of the message
                 whole=not filtered,
             )
@@ -658,12 +674,16 @@ class HelpersMixin(_MixinBase):
             return "dict", entries, val_repr, other_repr, (reported_val, reported_other) if filtered else None
         if filtered and _both_list_like(val, other):
             actual_items, expected_items = cast("list | tuple", val), cast("list | tuple", other)
-            reported_val = self._selected_items_only(actual_items, expected_items, ignore, include)
-            reported_other = self._selected_items_only(expected_items, actual_items, ignore, include)
+            reported_val = self._selected_items_only(actual_items, expected_items, ignore, include, config)
+            reported_other = self._selected_items_only(
+                expected_items, actual_items, ignore, include, config, expected=True
+            )
+            # The comparator's operands must be the same pair the filter prepared.
             entries = _sub_diff_entries(reported_val, reported_other, _ROOT, config=config) or []
-            if _aligned_match_indices(reported_val, reported_other) is None:
+            positional = config is not None and config.positional
+            if positional or _aligned_match_indices(reported_val, reported_other) is None:
                 val_repr = run_nested(list_repr(reported_val, reported_other))
-                other_repr = run_nested(list_repr(reported_other, reported_val))
+                other_repr = run_nested(list_repr(reported_other, reported_val, True))
             else:
                 # two sequences that shifted apart are paired by alignment in the diff, so in the message too
                 val_repr = _elided_seq_repr(reported_val, reported_other)
@@ -673,23 +693,35 @@ class HelpersMixin(_MixinBase):
         return "scalar", [], _safe_repr(val), _safe_repr(other), None
 
     def _selected_items_only(
-        self, items: list | tuple, others: list | tuple, ignore: object, include: object
+        self,
+        items: list | tuple,
+        others: list | tuple,
+        ignore: object,
+        include: object,
+        config: _CompareConfig | None = None,
+        *,
+        expected: bool = False,
     ) -> list | tuple:
         """A copy of a sequence whose elements compared by their fields hold only the keys that were looked at.
 
         An element is compared by its fields where its counterpart in *others* has fields too, and whole where it
         has none.  Copied with keys left out all the same, a value its counterpart equals was shown as differing.
-        Two sequences of different lengths have no counterparts: no element of them was compared, and the diff
-        pairs them by alignment, so there every element with fields is copied without the keys left out.
+        Different lengths use alignment unless a comparator needs the original pair at each index.
         """
-        paired = len(items) == len(others)
+        positional = len(items) == len(others) or (config is not None and config.positional)
         kept = []
         for index, item in enumerate(items):
-            fields, beside = fields_pair(item, others[index]) if paired else (as_fields(item), None)
+            paired = positional and index < len(others)
+            if paired and comparator_owns(others[index] if expected else item, config):
+                kept.append(item)
+                continue
+            fields, beside = fields_pair(item, others[index], config) if paired else (as_fields(item), None)
             if fields is None or (paired and beside is None):
                 kept.append(item)
             else:
-                kept.append(self._selected_keys_only(fields, ignore, include, type(item), beside))
+                kept.append(
+                    self._selected_keys_only(fields, ignore, include, item, beside, config=config, expected=expected)
+                )
         return tuple(kept) if isinstance(items, tuple) else kept
 
     def _key_filter_note(self, ignore: object, include: object) -> str:

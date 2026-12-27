@@ -6,9 +6,52 @@ import typing
 
 import pytest
 
-from assertpy import AssertionFailure, assert_that, match
+from assertpy import AssertionFailure, assert_that, match, soft_assertions
 from assertpy._engine import _equality
 from tests.optional import needs
+
+
+@pytest.mark.parametrize("nested", [False, True])
+def test_selecting_the_same_nan_key_as_the_mapping_uses_identity(nested):
+    key = float("nan")
+    actual, expected = {key: {"id": 1}}, {key: {"id": 2}}
+    selector = (key, "id") if nested else key
+    with pytest.raises(AssertionFailure):
+        assert_that(actual).is_equal_to(expected, include=selector)
+    assert_that(actual).not_.is_equal_to(expected, include=selector)
+    assert_that(actual).is_equal_to(expected, ignore=selector)
+    assert_that(match.equal_to(expected, include=selector).matches(actual)).is_false()
+    assert_that(match.equal_to(expected, ignore=selector).matches(actual)).is_true()
+    with pytest.raises(AssertionFailure, match="did not include key"):
+        assert_that(actual).not_.is_equal_to(expected, include=float("nan"))
+
+
+def test_literal_selection_uses_the_stored_keys_hash_and_equality_direction():
+    @dataclasses.dataclass(eq=False)
+    class Key:
+        accepts: bool
+        code: int = 1
+
+        def __hash__(self):
+            return self.code
+
+        def __eq__(self, other):
+            return self.accepts
+
+    stored, selector = Key(True), Key(False)
+    actual = {stored: {"id": 1, "extra": 2}}
+    expected = {stored: {"id": 2, "extra": 2}}
+    assert selector in actual
+    for spec in (selector, (selector, "id")):
+        with pytest.raises(AssertionFailure) as caught:
+            assert_that(actual).is_equal_to(expected, include=spec)
+        (entry,) = caught.value.diff.entries
+        assert_that(entry.path).ends_with(".id")
+        assert_that(actual).is_equal_to(expected, ignore=spec)
+        assert_that(match.equal_to(expected, include=spec).matches(actual)).is_false()
+    assert_that(actual).is_equal_to({stored: {"id": 1, "extra": 3}}, include=(selector, "id"))
+    with pytest.raises(AssertionFailure):
+        assert_that(actual).is_equal_to(expected, ignore=Key(True, code=2))
 
 
 def test_ignore_key():
@@ -317,6 +360,46 @@ def test_failure_include_deep_missing():
     assert_that(str(exc_info.value)).is_equal_to("Expected <{'b': 2}> to include key <c>, but did not include key <c>.")
 
 
+@pytest.mark.parametrize("options", [{}, {"tolerance": 0.01}, {"ignore_null": True}])
+def test_a_missing_path_precedes_equality_and_a_difference_in_another_key(options):
+    for other in (1, 2):
+        actual = {0: 1, 1: {}}
+        expected = {0: other, 1: {}}
+        selector = [0, (1, "id")]
+        for check in (assert_that(actual).check(), assert_that(actual).check().not_):
+            result = check.is_equal_to(expected, include=selector, **options)
+            assert_that(result.passed).is_false()
+            assert_that(result.message).contains("did not include key <id>")
+        assert_that(match.equal_to(expected, include=selector, **options).matches(actual)).is_false()
+
+
+def test_an_extension_using_dict_not_equal_directly_reports_a_missing_key():
+    with pytest.raises(AssertionFailure, match="did not include key <id>"), soft_assertions():
+        verdict = assert_that({})._dict_not_equal({}, {}, include="id")
+        assert verdict is None
+
+
+def test_include_compares_a_value_without_fields_whole():
+    assert_that({"user": None}).is_equal_to({"user": None}, include=("user", "id"))
+    assert_that({"user": None}).not_.is_equal_to({"user": 7}, include=("user", "id"))
+
+
+@pytest.mark.parametrize(
+    ("actual", "expected", "options"),
+    [
+        ([{"id": 1}, {}], [{"id": 2}, {"id": 3}], {}),
+        ([{}], [], {}),
+        ({}, collections.OrderedDict(), {"strict_types": True}),
+        ([{}], [{}], {"comparators": {dict: lambda left, right: True}}),
+        ({}, {}, {"comparators": {dict: lambda left, right: True}}),
+    ],
+)
+def test_a_missing_include_precedes_a_shortcut(actual, expected, options):
+    with pytest.raises(AssertionFailure, match="did not include key <id>"):
+        assert_that(actual).not_.is_equal_to(expected, include="id", **options)
+    assert_that(match.equal_to(expected, include="id", **options).matches(actual)).is_false()
+
+
 def test_failure_include_multi_keys():
     with pytest.raises(AssertionError) as exc_info:
         assert_that({"a": 1, "b": 2}).is_equal_to({"a": 1, "b": 3}, include=["a", "b"])
@@ -488,6 +571,21 @@ def _knotted(value: object) -> tuple:
 
 class _Kept(list):
     """A list of a class of its own, which is rebuilt by its class and so cannot be put on record empty."""
+
+
+def test_a_flat_include_can_share_field_names_only_with_the_same_record_class():
+    rows = [_Link(value=1), _Link(value=2)]
+    assert_that(rows).is_equal_to([{"value": 1}, {"value": 2}], include="value")
+    with pytest.raises(AssertionFailure, match="did not include key <value>"):
+        assert_that([*rows, {}]).not_.is_equal_to(rows, include="value")
+
+
+def test_a_key_filter_keeps_the_type_of_an_element_without_fields():
+    actual, expected = [_Kept([1])], [[1]]
+    options = {"ignore": "unused", "strict_types": True}
+    with pytest.raises(AssertionFailure):
+        assert_that(actual).is_equal_to(expected, **options)
+    assert_that(match.equal_to(expected, **options).matches(actual)).is_false()
 
 
 @dataclasses.dataclass
@@ -849,6 +947,43 @@ class TestAMisspeltOptionIsRefused:
 class _Holder:
     v: int
     next: object = None
+
+
+@pytest.mark.parametrize("filters", [{"ignore": "unused"}, {"include": ("next", "value")}])
+@pytest.mark.parametrize("cyclic", [False, True])
+def test_a_nested_record_comparator_receives_the_original_pair(filters, cyclic):
+    first, second = _Link(value=True), _Link(value=1)
+    if cyclic:
+        first.next, second.next = first, second
+    actual, expected = _Holder(0, first), _Holder(0, second)
+
+    def same_type(left, right):
+        assert left is first and right is second
+        return type(left.value) is type(right.value)
+
+    options = {**filters, "comparators": {_Link: same_type}}
+    with pytest.raises(AssertionFailure) as caught:
+        assert_that(actual).is_equal_to(expected, **options)
+    assert_that([entry.path for entry in caught.value.diff.entries]).is_equal_to(["next"])
+    assert_that(actual).not_.is_equal_to(expected, **options)
+    assert_that(match.equal_to(expected, **options).matches(actual)).is_false()
+    assert_that(match.equal_to([expected], **options).matches([actual])).is_false()
+
+
+@pytest.mark.parametrize("owner", [list, "next"])
+def test_a_container_comparator_gets_the_original_records_inside_a_field(owner):
+    first, second = [_Link(value=1)], [_Link(value=2)]
+    actual, expected = _Holder(0, first), _Holder(0, second)
+
+    def same_value(left, right):
+        assert left is first and right is second
+        return left[0].value == right[0].value
+
+    options = {"include": "next", "comparators": {owner: same_value}}
+    with pytest.raises(AssertionFailure) as caught:
+        assert_that(actual).is_equal_to(expected, **options)
+    assert_that([entry.path for entry in caught.value.diff.entries]).is_equal_to(["next"])
+    assert_that(match.equal_to(expected, **options).matches(actual)).is_false()
 
 
 class TestADictBesideARecordIsReadAsDeep:

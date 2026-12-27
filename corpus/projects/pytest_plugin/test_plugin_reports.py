@@ -65,7 +65,9 @@ REPORTS = (
 )
 
 
-def run_suite(tmp_path, source, *extra, filename="test_child.py", outcome=pytest.ExitCode.OK, tally="2 passed"):
+def run_suite(
+    tmp_path, source, *extra, filename="test_child.py", full_suite=False, outcome=pytest.ExitCode.OK, tally="2 passed"
+):
     """Write a suite into a temporary directory, run it there, and hand back the finished process.
 
     Nothing here is read before the run's own outcome has been: a child that died in a hook, failed to
@@ -74,7 +76,8 @@ def run_suite(tmp_path, source, *extra, filename="test_child.py", outcome=pytest
     expects and how the tally should read, because "it printed the heading" is not the same claim.
     """
     (tmp_path / filename).write_text(source, encoding="utf-8")
-    command = [sys.executable, "-m", "pytest", filename, "-q", "-p", "no:cacheprovider", *extra]
+    selection = [] if full_suite else [filename]
+    command = [sys.executable, "-m", "pytest", *selection, "-q", "-p", "no:cacheprovider", *extra]
     finished = subprocess.run(command, cwd=tmp_path, capture_output=True, text=True, timeout=300, check=False)
     finished.said = finished.stdout + finished.stderr
     assert_that(finished.said).described_as("the plugin took the run down").does_not_contain("INTERNALERROR")
@@ -213,7 +216,7 @@ def test_a_key_two_workers_reached_is_counted_once_for_the_run(tmp_path):
 
 
 def test_the_orphan_sweep_sees_what_every_worker_touched(tmp_path):
-    """A snapshot nobody reaches is removed on an update run, and what was reached came from the workers.
+    """Only a full update removes a stale snapshot, keeping the keys reached by both workers.
 
     The controller does the removing and runs no tests, so a worker whose touches never arrived would
     take live snapshots with it.  Checked on the file, not on the report: the removal is the effect.
@@ -225,7 +228,12 @@ def test_the_orphan_sweep_sees_what_every_worker_touched(tmp_path):
 
     recorded["nobody-reaches-this"] = {"stale": True}
     stored.write_text(json.dumps(recorded), encoding="utf-8")
-    finished = run_suite(tmp_path, TOUCHING_SUITE, "-n", "2", "--assertpy-snapshot-update", *CAPTURING)
+    update = ("-n", "2", "--assertpy-snapshot-update", *CAPTURING)
+    run_suite(tmp_path, TOUCHING_SUITE, *update)
+    after_selection = json.loads(stored.read_text(encoding="utf-8"))
+    assert_that(after_selection).described_as("selecting a file protects unvisited keys").is_equal_to(recorded)
+
+    finished = run_suite(tmp_path, TOUCHING_SUITE, *update, full_suite=True)
     swept = json.loads(stored.read_text(encoding="utf-8"))
     assert_that(sorted(swept)).described_as("the stale key is gone and the live ones stayed").is_equal_to(
         sorted(set(recorded) - {"nobody-reaches-this"})

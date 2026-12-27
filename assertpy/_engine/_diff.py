@@ -481,8 +481,8 @@ class _Walk:
 
     def __init__(self, config: _CompareConfig | None, *, aligns: bool = True) -> None:
         self.config = config
-        self.aligns = aligns
-        """Whether two sequences may be paired by alignment: not in a walk `_graphs_differ` runs."""
+        self.aligns = aligns and (config is None or not config.positional)
+        """Whether the walk can pair shifted sequences by alignment."""
         self.entries: list[DiffEntry] = []
         self.paired: dict[tuple[int, int], tuple[object, object]] = {}
         self.stack: list[_Frame] = []

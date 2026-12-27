@@ -175,9 +175,10 @@ await assert_that(get_order).eventually().within(10).ignoring(
     immediately. On timeout the last failure is chained for context. `ignoring` accepts only
     `Exception` subclasses, so `KeyboardInterrupt` and friends can never be swallowed.
 
-    Polling itself is always strict, since retrying requires hard failures. Only the final timeout
-    failure honors the builder's mode: inside `soft_assertions()` it is collected instead of
-    raised, and under `assert_warn()` it is logged.
+    Each attempt runs in strict mode, including `assert_that()` calls inside the probe. If the probe
+    fails an assertion and then succeeds on retry, the outer `soft_assertions()` block collects no
+    failure from that poll. On timeout the block collects one failure. Under `assert_warn()` the
+    timeout is logged.
 
     The timeout bounds the retries, not a single call. A call in flight is never interrupted, so a
     probe that takes 30 seconds makes a 5-second poll take 30. Bound the call itself, with the timeout
@@ -464,8 +465,8 @@ pytest --assertpy-snapshot-ci
 
 ### Obsolete snapshots
 
-When a test is deleted its stored snapshot lingers on disk. At the end of a run assertpy reports
-snapshots it did not touch:
+When a test is deleted its stored snapshot lingers on disk. After a successful full run, assertpy
+reports snapshots it did not touch:
 
 ```text
 assertpy snapshots:
@@ -477,9 +478,15 @@ Each line carries a short hint on how to remove it. Reporting is always safe.
 
 Removal is conservative:
 
-- An obsolete sub-snapshot (a line-number key in a file whose module still ran) is pruned only under
-  update mode on a *full* run, so a run narrowed by `-k`, `-m`, `--lf` or `--ff` never deletes a snapshot
-  whose test was merely deselected.
+- Run `pytest --assertpy-snapshot-update` from the suite root without selecting paths to prune
+  obsolete line-number keys. Two tests in different modules can share a snapshot file through a helper.
+  Starting pytest outside its root directory or passing a file, directory or node ID keeps the other
+  keys in that file. The selected tests can still update their own entries.
+- Skips, deselection, a lost worker or an interrupted run prevent pruning. So do `--ignore`,
+  `--ignore-glob`, `--deselect`, `-k`, `-m`, `--lf` and `--ff`.
+- The plugin checks the exit status after ordinary `pytest_sessionfinish` hooks, including those
+  marked `trylast=True`. Each xdist worker sends its result to the controller after this check.
+  A plugin wrapping that entire step can still change the status later.
 - A whole obsolete file is only reported, never deleted.
 - Under `pytest-xdist` the workers' touched snapshots are merged on the controller first, so a snapshot
   used on another worker is never taken for an orphan.

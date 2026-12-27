@@ -11,7 +11,7 @@ from collections import OrderedDict, deque
 from itertools import pairwise
 from typing import TYPE_CHECKING, Any, Final
 
-from . import _passes
+from . import _passes, _soft
 from ._engine._compare import _is_infinite, _is_nan
 from ._engine._operations import DESCRIBES, WITHOUT_A_VERDICT
 from ._engine._require import argument, refuse
@@ -663,6 +663,7 @@ class AsyncAssertionBuilder:
             # held across the probe as well, whose own assertions are part of the attempt; released before the backoff
             kept = _passes.holding() if _passes.open_blocks else None
             token = _passes.held.set(kept) if kept is not None else None
+            soft = _soft.suspend()
             try:
                 try:
                     val = self._func()
@@ -671,6 +672,7 @@ class AsyncAssertionBuilder:
                     probed = val
                     builder = _replay(self._builder_func, val, self._description, self._steps)
                 finally:
+                    _soft.restore(soft)
                     if kept is not None and token is not None:
                         _passes.release(kept, token)
                 if _COLLECT_RETRIES and recorder is not None and recorder.total_polls:
@@ -829,6 +831,7 @@ class SyncAssertionBuilder:
                 probed = _PROBE_UNSET
                 kept = _passes.holding() if _passes.open_blocks else None
                 token = _passes.held.set(kept) if kept is not None else None
+                soft = _soft.suspend()
                 try:
                     try:
                         val = self._func()
@@ -842,6 +845,7 @@ class SyncAssertionBuilder:
                         # a blocking chain polls all of it at every call, and the call reports the step it added
                         builder = _replay(self._builder_func, val, self._description, steps, len(steps) - 1)
                     finally:
+                        _soft.restore(soft)
                         if kept is not None and token is not None:
                             _passes.release(kept, token)
                     if _COLLECT_RETRIES and recorder is not None and recorder.total_polls:

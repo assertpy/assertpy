@@ -3,7 +3,7 @@ from __future__ import annotations
 import functools
 import sys
 import uuid as _uuid_mod
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
 from fractions import Fraction
@@ -31,7 +31,6 @@ from ._engine._compare import (
     _is_real_number,
     _keyed_types_differ,
     _non_finite,
-    _resolve_comparator,
     plainly_within,
     require_rel,
     within_either,
@@ -39,10 +38,12 @@ from ._engine._compare import (
 )
 from ._engine._equality import (
     IncludeKeysMissingError,
+    comparator_owns,
     filtered_differs,
     key_specs_given,
     mapping_differs,
     mapping_shaped,
+    require_includes,
     values_differ,
 )
 from ._engine._introspection import (
@@ -678,6 +679,7 @@ class EqualToMatcher(_OfTheValueItself):
                 bool(options.get("ignore_null", False)),
                 strict_types,
                 options.get("rel"),
+                filtered="comparators" in options and (key_specs_given(self.ignore) or key_specs_given(self.include)),
             )
             if options or strict_types
             else None
@@ -698,28 +700,34 @@ class EqualToMatcher(_OfTheValueItself):
 
     def _configured_match(self, value: Any) -> bool:
         """The comparison under options: a comparator owning the root, strict types, a key filter, then the walk."""
-        if self.config is not None and _resolve_comparator(value, self.config, field=None) is not None:
-            return not values_differ(value, self.expected, self.config, at_root=True)
+        selected = None
+        if key_specs_given(self.include):
+            try:
+                selected = require_includes(value, self.expected, self.include)
+            except IncludeKeysMissingError:
+                return False
+        # A matcher may be reused, even concurrently. Each comparison owns just its own projections.
+        config = self.config
+        if config is not None and config.positional:
+            config = replace(config, originals={})
+        if comparator_owns(value, config):
+            return not values_differ(value, self.expected, config, at_root=True)
         if self.strict_types and type(value) is not type(self.expected):
             return False
         if mapping_shaped(value, check_values=False) and mapping_shaped(self.expected, check_values=False):
-            try:
-                return not mapping_differs(
-                    value, self.expected, ignore=self.ignore, include=self.include, config=self.config
-                )
-            except IncludeKeysMissingError:
-                return False  # an include naming an absent key: a mistake in the spec, so nothing matches
+            return not mapping_differs(
+                value,
+                self.expected,
+                ignore=self.ignore,
+                include=selected,
+                config=config,
+            )
         if self.strict_types and _keyed_types_differ(value, self.expected):
             # the flag walks to the leaves: a composite whose `==` is true says nothing about the types inside
             return False  # a set the walker does not decompose, and a mapping key it walks straight past
-        if key_specs_given(self.ignore) or key_specs_given(self.include):
-            try:
-                return not filtered_differs(
-                    value, self.expected, ignore=self.ignore, include=self.include, config=self.config
-                )
-            except IncludeKeysMissingError:
-                return False
-        return not values_differ(value, self.expected, self.config, at_root=True)
+        if key_specs_given(self.ignore) or selected is not None:
+            return not filtered_differs(value, self.expected, ignore=self.ignore, include=selected, config=config)
+        return not values_differ(value, self.expected, config, at_root=True)
 
     def _settings(self) -> str:
         """The comparison settings in force, in the same words the assertion uses for them.

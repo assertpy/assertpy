@@ -1,4 +1,10 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 280 60">
+  <style>
+    @media (prefers-color-scheme: dark) {
+      text { fill: #f0f0f0; }
+      tspan:last-child { fill: #60a5fa; }
+    }
+  </style>
   <text x="140" y="46" text-anchor="middle" font-family="'Segoe UI', Helvetica, Arial, sans-serif" font-size="48" font-weight="300" fill="#1a1a1a" letter-spacing="-1">
     <tspan font-weight="600">assert</tspan><tspan>py</tspan><tspan font-weight="600" fill="#2563eb">2</tspan>
   </text>

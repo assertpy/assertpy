@@ -13,7 +13,6 @@ concurrency:
 permissions:
   contents: read
 
-# every suite runs on four workers by file: split by test, a pair in test_snapshots.py races on the cwd __snapshots
 jobs:
   test:
     timeout-minutes: 15
@@ -91,7 +90,7 @@ jobs:
         # the token rather than who opened the pull request: dependabot pushes its branches into this
         # repository, so a fork test reads false for it and it still runs without secrets.
         if: matrix.full-deps && env.CODECOV_TOKEN != ''
-        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
+        uses: codecov/codecov-action@84b928902c8a96b3233d9019a0c1384c2a593d32 # v7.2.0
         with:
           token: ${{ secrets.CODECOV_TOKEN }}
           files: coverage.xml

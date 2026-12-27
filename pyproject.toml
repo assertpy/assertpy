@@ -130,7 +130,8 @@ integrations = [
 ]
 typecheck = [
     "django-stubs>=5.0",
-    "mypy>=2.3.0",
+    # mypy 2.5.0 infers Any for satisfies(TypeIs) on dict[str, Any] and is_not_none() on an optional callable.
+    "mypy>=2.3.0,!=2.5.0",
     # pandas ships no `py.typed`, so its public typing contract lives here.  Without it a checker
     # either reads pandas' source or gives up, and the frame/array classification changes per checker
     "pandas-stubs>=2.2",
@@ -164,6 +165,8 @@ benchmark = [
 
 [tool.mutmut]
 source_paths = ["assertpy/"]
+# test_log_passes.py compares the logger output with the example in docs/guides/errors.md.
+also_copy = ["docs"]
 # mutmut's trampoline renames every function of the mutated module to `xǁClassǁnameǁ__mutmut_orig`
 # and adds a frame to the stack. A test that asserts on the *shape of execution* rather than on the
 # result therefore fails against the unmutated baseline as well, and mutmut reads a red baseline as
@@ -181,10 +184,7 @@ source_paths = ["assertpy/"]
 # parse is the trampoline's rewrite rather than what anybody ships. Named one by one rather than by
 # file, since their neighbours in both files run fine and are worth keeping.
 #
-# Two guards are excluded for a different reason, being about source text rather than about library
-# behaviour: the doc-example guard reads `docs/*.md` at runtime, which `also_copy` would have to carry
-# into the mutants tree, and the typing-claims guard scans the package's own `.py` files - which under
-# mutation are the trampoline's rewrite of them, not the source anybody ships.
+# The doc-example guard runs in its own job. The typing-claims guard would scan mutmut's rewritten sources.
 #
 # The subprocess classes are excluded for a third: they run pytest as a child, which starts from
 # the `mutants/` tree. It exits non-zero, the assertions read an empty stdout, and the baseline goes
@@ -194,6 +194,7 @@ pytest_add_cli_args = [
     """\
     not TestPytestPluginDiffRendering \
     and not TestSnapshotKeyReuseUnderXdist \
+    and not test_only_a_complete_success_prunes_a_shared_helpers_snapshots \
     and not TestAForgottenAwaitUnderErrorFilters \
     and not TestTheProfileFromAConfigFile \
     and not TestTheDiffTravelsWithTheFailure \

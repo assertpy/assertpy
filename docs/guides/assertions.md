@@ -659,9 +659,18 @@ attrs classes and plain objects.
 - Any other mapping, such as `MappingProxyType` or `ChainMap`, is read by its keys.
 - Sequences are compared element by element under the same filters. One failure covers both sequences,
   and its diff lists each differing element at a path from the sequence: `[1].name`.
+- An explicit `include` key must exist on the actual side in every row with fields. A missing key fails
+  even under `.not_`, even when an earlier row differs or a numeric tolerance would allow a match.
+  A regex or type selector may match no keys. Inside a path, each match selects a value to check.
+  For example, `include=(re.compile("^user_"), "id")` compares only `id` in each matching record.
+  A record missing `id` fails the assertion. Overlapping paths combine their selected fields.
+  If both sides select a key, a type path matching either value contributes its fields to both sides.
+- An exact key follows dictionary lookup, including object identity. If a key is NaN, use the same
+  object that was used to create the mapping.
 - A key applies at the level it names. A nested-path tuple enters the value under its first key and reads
   it by fields (keys, for a mapping). Under `ignore=("user", "id")` a dict and a dataclass holding the same
-  under `user` are equal.
+  under `user` are equal. If the path reaches a value without fields, such as `None`, the comparison
+  takes that value whole.
 - A record (dataclass, attrs instance, model) is read by its fields all the way down, and so is a dict held
   against one, whatever `==` the record has. Under two plain dicts a record is compared by its `==` unless a
   path enters it. An `OrderedDict` under a record keeps its order.
@@ -743,6 +752,10 @@ comparators, anywhere in the graph:
 - `comparators`: maps a `type` or a field name to an `(actual, expected) -> bool` predicate. A field-name
   key wins over a type key.
     - A matched node, a value or a whole container, is decided by the predicate alone, at any depth.
+    - A comparator for a row or a nested record receives the original pair, including fields named in
+      `ignore`. Key filters apply when comparison descends into fields.
+      With both a key filter and a comparator, sequences at any depth are paired by index in the
+      comparison and the diff, even for differing lengths.
     - A container `==` holds equal is still walked, so a comparator stricter than `==` fails a pair inside a
       list, a dict or a deque.
     - Left to `==`: mapping keys, set members, whatever a container shared by both sides holds, and what an

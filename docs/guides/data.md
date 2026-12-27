@@ -82,6 +82,9 @@ assert_that(payload).at_json_path("$.data.id").satisfies(is_int).is_between(1, 9
 Validate a response body against an OpenAPI operation's response schema - the one contract check none of
 the other assertion libraries here offer.
 
+Pass the path exactly as it appears in the document's `paths` mapping. For example, `/files%3Areport`
+and `/files:report` select distinct entries.
+
 Three spec dialects are read:
 
 - **OpenAPI 3.1 and 3.2**, as written: both carry JSON Schema 2020-12

@@ -11,21 +11,21 @@ from ._engine._compare import (
     _build_compare_config,
     _config_note,
     _guarded_equal,
-    _kinds_never_equal,
-    _node_decision,
-    _resolve_comparator,
     _types_differ,
 )
-from ._engine._diff import _build_equality_diff, _child_entries
+from ._engine._diff import _build_equality_diff
 from ._engine._equality import (
+    IncludeKeysMissingError,
+    _plain_sequence,
+    comparator_owns,
     fields_pair,
+    filtered_differs,
     filtered_to_nothing,
     key_specs_given,
     mapping_shaped,
+    require_includes,
 )
-from ._engine._introspection import is_namedtuple
 from ._engine._ordering import require_integer
-from ._engine._path import _ROOT
 from ._engine._require import argument, refuse, reject_unknown_kwargs, require_type, sized_len, verdict
 from ._hints import identity_candidate
 from ._matcher_impls import _is_matcher, _outcome_of, _ReadOnce, _require_class_info
@@ -83,17 +83,21 @@ class BaseMixin(SatisfiesMixin):
         Keyword Args:
             ignore (Hashable | list | set | frozenset | None): the key/field (or list/set/frozenset of
                 keys/fields) to ignore.  Besides exact keys and nested-path tuples, a ``re.Pattern`` matches
-                field names by regex and a ``type`` matches fields by value type.
+                field names by regex and a ``type`` matches fields by value type. A pattern or type
+                inside a path applies the remaining segments to every match.
             include (Hashable | list | set | frozenset | None): the key/field (or list/set/frozenset of
                 keys/fields) to include.  Accepts the same ``re.Pattern`` / ``type`` specs as ``ignore``.  A
-                key the value does not have fails the assertion with or without ``not_``.
+                key missing from an actual mapping or record fails the assertion with or without
+                ``not_``. All rows are checked for those keys before the first difference can end the comparison.
             tolerance (float | None): an absolute tolerance that widens ``==`` for every pair of real-number
                 leaves anywhere in the structure: a pair ``==`` holds equal stays equal, and any other is
                 measured as [`is_close_to()`][assertpy.numeric.NumericMixin.is_close_to] measures it.
             comparators (dict | None): a dict mapping a ``type`` or a field name to an
                 ``(actual, expected) -> bool`` predicate that alone decides every node it matches, the root
                 included, even inside a container whose ``==`` holds; a field-name key wins over a type
-                key.  Mapping keys, set members and whatever a container shared by both sides holds are
+                key. A comparator for a nested record or sequence element receives the original pair before
+                field filtering. With a key filter and comparators, sequences are paired by index at every depth.
+                Mapping keys, set members and whatever a container shared by both sides holds are
                 left to ``==``.
             ignore_null (bool): when ``True``, skip any named field the *expected* side leaves ``None``
                 (a partial expected/template), at any depth.  Only the expected side is skipped, so an
@@ -240,6 +244,7 @@ class BaseMixin(SatisfiesMixin):
                 kwargs.get("ignore_null", False),
                 kwargs.get("strict_types", False),
                 kwargs.get("rel"),
+                filtered="comparators" in kwargs and (key_specs_given(ignore) or key_specs_given(include)),
             )
 
         operand = _ambiguous_array_operand(self.val, other)
@@ -268,7 +273,18 @@ class BaseMixin(SatisfiesMixin):
         """The dispatch of `is_equal_to` once its options are parsed, so the caller can scope them."""
         # read once: code of the value can put another on the builder while it is compared and printed
         val = self.val
-        if config is not None and config.comparators and _resolve_comparator(val, config, field=None) is not None:
+        selected = None
+        if include is not None and key_specs_given(include):
+            # A comparator, strict type check or early difference can end the walk before a missing key.
+            message = None
+            try:
+                selected = require_includes(val, other, include)
+            except IncludeKeysMissingError as absent:
+                message = absent.message(self._fmt_items)
+            if message is not None:
+                self._unmet(message, expected=other)
+                return self
+        if config is not None and comparator_owns(val, config):
             # a comparator owns the root as it owns any node, ahead of strict types and of the key walk
             return self._config_verdict(other, config)
         if config is not None and config.strict_types and _types_differ(val, other):
@@ -282,41 +298,35 @@ class BaseMixin(SatisfiesMixin):
             )
 
         if mapping_shaped(val, check_values=False) and mapping_shaped(other, check_values=False):
-            if self._dict_not_equal(val, other, ignore=ignore, include=include, config=config):
+            if self._dict_not_equal(val, other, ignore=ignore, include=selected, config=config):
                 self._dict_err(val, other, ignore=ignore, include=include, config=config)
             else:
                 self._note_if_nothing_compared(val, other, ignore=ignore, include=include)
-        elif key_specs_given(ignore) or key_specs_given(include):
-            val_is_namedtuple = is_namedtuple(val)
-            other_is_namedtuple = is_namedtuple(other)
-            if (
-                isinstance(val, (list, tuple))
-                and isinstance(other, (list, tuple))
-                and not val_is_namedtuple
-                and not other_is_namedtuple
-            ):
-                self._seq_equal_with_filter(val, other, ignore=ignore, include=include, config=config)
-            else:
-                self._obj_equal_with_filter(val, other, ignore=ignore, include=include, config=config)
+        elif key_specs_given(ignore) or selected is not None:
+            self._compare_filtered(val, other, ignore=ignore, include=include, selected=selected, config=config)
         elif config is not None:
             return self._config_verdict(other, config)
         else:
-            # the one branch deciding with `==`, asked first since a type may rewrite its own `__eq__` while answering
-            self._equality_comparison = identity_candidate(val, other)
-            if not _guarded_equal(val, other):
-                if _both_list_like(val, other):
-                    actual_repr = _truncated(_elided_seq_repr(val, other))
-                    expected_repr = _truncated(_elided_seq_repr(other, val))
-                else:
-                    actual_repr, expected_repr = _disambiguated(val, other)
-                diff = _build_equality_diff(val, other)
-                self._compared = (val, other)
-                return self.error(
-                    f"Expected <{actual_repr}> to be equal to <{expected_repr}>, but was not.",
-                    actual=val,
-                    expected=other,
-                    diff=diff,
-                )
+            return self._plain_verdict(val, other)
+        return self
+
+    def _plain_verdict(self, val: object, other: object) -> Self:
+        # the one branch deciding with `==`, asked first since a type may rewrite its own `__eq__` while answering
+        self._equality_comparison = identity_candidate(val, other)
+        if not _guarded_equal(val, other):
+            if _both_list_like(val, other):
+                actual_repr = _truncated(_elided_seq_repr(val, other))
+                expected_repr = _truncated(_elided_seq_repr(other, val))
+            else:
+                actual_repr, expected_repr = _disambiguated(val, other)
+            diff = _build_equality_diff(val, other)
+            self._compared = (val, other)
+            return self.error(
+                f"Expected <{actual_repr}> to be equal to <{expected_repr}>, but was not.",
+                actual=val,
+                expected=other,
+                diff=diff,
+            )
         return self
 
     def _config_verdict(self, other: object, config: _CompareConfig) -> Self:
@@ -334,16 +344,20 @@ class BaseMixin(SatisfiesMixin):
             )
         return self
 
-    def _obj_equal_with_filter(self, actual, expected, *, ignore=None, include=None, config=None):
-        """Compare two objects by converting to dicts and applying ignore/include filters."""
+    def _compare_filtered(self, actual, expected, *, ignore, include, selected, config):
+        """Compare sequences by element and records by field, keeping the original specs for the failure."""
+        if _plain_sequence(actual) and _plain_sequence(expected):
+            if filtered_differs(actual, expected, ignore=ignore, include=selected, config=config):
+                self._dict_err(actual, expected, ignore=ignore, include=include, config=config)
+            return
         # a plain dict against an object is what the sequence path already compares element by element
-        actual_dict, expected_dict = fields_pair(actual, expected)
+        actual_dict, expected_dict = fields_pair(actual, expected, config)
         if actual_dict is None or expected_dict is None:
             raise TypeError(
                 "ignore/include requires dict-like objects or objects with introspectable fields"
                 " (dataclass, namedtuple, attrs, Pydantic model, or object with __dict__)"
             )
-        if self._dict_not_equal(actual_dict, expected_dict, ignore=ignore, include=include, config=config):
+        if self._dict_not_equal(actual_dict, expected_dict, ignore=ignore, include=selected, config=config):
             # a dict read beside a record is a copy, and the failure hands back the caller's own
             held = (
                 actual if isinstance(actual, dict) else actual_dict,
@@ -361,36 +375,6 @@ class BaseMixin(SatisfiesMixin):
             and filtered_to_nothing(actual, expected, ignore=ignore, include=include)
         ):
             self._compared_nothing = True
-
-    def _seq_equal_with_filter(self, actual, expected, *, ignore=None, include=None, config=None):
-        """Compare two sequences pairwise, an element with fields through them under ``ignore``/``include``.
-
-        The first element that differs, or a length that does, ends the comparison, and the failure is one for the
-        two sequences, as a dict's is.  It used to be the element's own, which said neither where it stood nor what
-        else differed, and a length or a plain element failed with no diff at all.  A list is no tuple under a
-        key option either, where the ``==`` of both declines the other (`_kinds_never_equal`).
-        """
-        if len(actual) == len(expected) and not _kinds_never_equal(actual, expected):
-            for actual_item, expected_item in zip(actual, expected, strict=True):
-                differs = self._item_differs(actual_item, expected_item, ignore, include, config)
-                if differs is None:
-                    return
-                if differs:
-                    break
-            else:
-                return
-        self._dict_err(actual, expected, ignore=ignore, include=include, config=config)
-
-    def _item_differs(self, actual_item, expected_item, ignore, include, config) -> bool | None:
-        """Whether one element of a sequence differs from its counterpart, or ``None`` once a prerequisite failed."""
-        actual_fields, expected_fields = fields_pair(actual_item, expected_item)
-        if actual_fields is not None and expected_fields is not None:
-            return self._dict_not_equal(actual_fields, expected_fields, ignore=ignore, include=include, config=config)
-        decision = _node_decision(actual_item, expected_item, config)
-        if decision in ("strict", "unanswered") or (decision == "recurse" and config is not None):
-            # the walk decides where `==` alone cannot: under strict types, on a graph, or under a config
-            return bool(_child_entries(actual_item, expected_item, _ROOT, descended_for=decision, config=config))
-        return decision != "equal"
 
     def is_not_equal_to(self, other: object) -> Self:
         """Asserts that val is not equal to other.

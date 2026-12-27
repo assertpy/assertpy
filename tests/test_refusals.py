@@ -135,10 +135,12 @@ def _refusals() -> list[tuple[str, str, int]]:
 
 
 @pytest.fixture(scope="module")
-def refusals() -> list[tuple[str, str, int]]:
+def refusals(tmp_path_factory: pytest.TempPathFactory) -> list[tuple[str, str, int]]:
     """Collected once per module, inside a test rather than at import: extensions registered by other
     files come and go with the run order, and a value frozen at import time would depend on it."""
-    return _refusals()
+    with pytest.MonkeyPatch.context() as patch:
+        patch.chdir(tmp_path_factory.mktemp("refusals"))  # even a wrong operand can record a snapshot
+        return _refusals()
 
 
 def test_the_sweep_actually_provokes_refusals(refusals):

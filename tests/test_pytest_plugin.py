@@ -2325,16 +2325,122 @@ class TestSnapshotUpdateOption:
 
 
 def _controller_config(reporter, *, full=True):
-    option = SimpleNamespace(keyword="" if full else "somekeyword", markexpr="", last_failed=False, failed_first=False)
+    option = SimpleNamespace(keyword="" if full else "somekeyword", markexpr="", lf=False, failedfirst=False)
     pluginmanager = SimpleNamespace(get_plugin=lambda name: reporter if name == "terminalreporter" else None)
     return SimpleNamespace(option=option, pluginmanager=pluginmanager, rootpath=pathlib.Path.cwd())
 
 
+def _finish_snapshots(session, status, *, failed_hook=False):
+    hook = pytest_plugin.pytest_snapshot_sessionfinish(session, status)
+    next(hook)
+    pytest_sessionfinish(session, status)
+    with pytest.raises(StopIteration):
+        hook.send(SimpleNamespace(excinfo=RuntimeError if failed_hook else None))
+
+
+@pytest.mark.usefixtures("_clean_registries")
 class TestSnapshotOrphans:
+    @pytest.mark.parametrize(
+        ("options", "late_failure"),
+        [
+            (["test_a.py"], None),
+            pytest.param(["-n", "2", "test_a.py"], None, marks=pytest.mark.needs("xdist")),
+            (["--ignore=test_b.py"], None),
+            ([], "controller"),
+            pytest.param(["-n", "2"], "worker", marks=pytest.mark.needs("xdist")),
+            pytest.param(["-n", "2"], None, marks=pytest.mark.needs("xdist")),
+            ([], None),
+        ],
+    )
+    def test_only_a_complete_success_prunes_a_shared_helpers_snapshots(self, tmp_path, options, late_failure):
+        (tmp_path / "pytest.ini").write_text("[pytest]\n", encoding="utf-8")
+        (tmp_path / "shared.py").write_text(
+            "from assertpy import assert_that\n"
+            "def first():\n    assert_that('first').snapshot()\n"
+            "def second():\n    assert_that('second').snapshot()\n",
+            encoding="utf-8",
+        )
+        for module, function in (("test_a", "first"), ("test_b", "second")):
+            (tmp_path / f"{module}.py").write_text(
+                f"import shared\ndef test_snapshot():\n    shared.{function}()\n", encoding="utf-8"
+            )
+        if late_failure:
+            (tmp_path / "conftest.py").write_text(
+                "import pytest\n@pytest.hookimpl(trylast=True)\n"
+                "def pytest_sessionfinish(session):\n"
+                f"    if hasattr(session.config, 'workerinput') == {late_failure == 'worker'}:\n"
+                "        session.exitstatus = pytest.ExitCode.TESTS_FAILED\n",
+                encoding="utf-8",
+            )
+        saved = tmp_path / "__snapshots" / "snap-shared.json"
+        saved.parent.mkdir()
+        saved.write_text('{"3": "old", "5": "second", "999": "obsolete"}', encoding="utf-8")
+        result = subprocess.run(
+            [sys.executable, "-m", "pytest", "-q", "--assertpy-snapshot-no-ci", "--assertpy-snapshot-update", *options],
+            cwd=tmp_path,
+            env={**os.environ, "PYTHONPATH": _CHECKOUT, "PYTEST_ADDOPTS": ""},
+            capture_output=True,
+            text=True,
+            timeout=180,
+        )
+        status = pytest.ExitCode.TESTS_FAILED if late_failure == "controller" else pytest.ExitCode.OK
+        assert_that(result.returncode).described_as(result.stdout + result.stderr).is_equal_to(status)
+        expected = {"3": "first", "5": "second"}
+        if "test_a.py" in options or "--ignore=test_b.py" in options or late_failure:
+            expected["999"] = "obsolete"
+        assert_that(json.loads(saved.read_text(encoding="utf-8"))).is_equal_to(expected)
+
+    @pytest.mark.parametrize(
+        "reason",
+        [
+            "subdirectory",
+            "deselected",
+            "skipped",
+            "collection",
+            "failed",
+            "interrupted",
+            "lost-worker",
+            "hook-error",
+            "full",
+        ],
+    )
+    def test_partial_runs_leave_the_other_tests_snapshot_intact(self, reason, tmp_path, monkeypatch):
+        saved = tmp_path / "snap-mod.json"
+        saved.write_text('{"10": 1, "30": 3}', encoding="utf-8")
+        monkeypatch.setattr(snapshot_module, "_TOUCHED", {(str(saved), "10")})
+        monkeypatch.setattr(snapshot_module, "_UPDATE_ALL", True)
+        config = _controller_config(MagicMock())
+        config.rootpath = tmp_path
+        config.invocation_params = SimpleNamespace(dir=tmp_path / "tests" if reason == "subdirectory" else tmp_path)
+        monkeypatch.setattr(pytest_plugin, "_session_config", [config])
+        if reason == "deselected":
+            pytest_plugin.pytest_deselected([SimpleNamespace(config=config)])
+        elif reason == "skipped":
+            pytest_plugin.pytest_runtest_logreport(SimpleNamespace(outcome="skipped"))
+        elif reason == "collection":
+            pytest_plugin.pytest_collectreport(SimpleNamespace(outcome="skipped", failed=False))
+        elif reason == "lost-worker":
+            pytest_testnodedown(SimpleNamespace(workeroutput={}), RuntimeError("worker stopped"))
+        status = {"failed": pytest.ExitCode.TESTS_FAILED, "interrupted": pytest.ExitCode.INTERRUPTED}.get(reason, 0)
+        _finish_snapshots(SimpleNamespace(config=config), status, failed_hook=reason == "hook-error")
+        assert_that("30" in json.loads(saved.read_text(encoding="utf-8"))).is_equal_to(reason != "full")
+
+    @pytest.mark.parametrize("deselected", [False, True])
+    def test_a_worker_reports_deselection_before_the_controller_prunes(self, monkeypatch, deselected):
+        worker = _controller_config(MagicMock())
+        worker.workeroutput = {}
+        monkeypatch.setattr(pytest_plugin, "_session_config", [worker])
+        pytest_plugin.pytest_deselected([SimpleNamespace(config=worker)] if deselected else [])
+        _finish_snapshots(SimpleNamespace(config=worker), 0)
+        controller = _controller_config(MagicMock())
+        monkeypatch.setattr(pytest_plugin, "_session_config", [controller])
+        pytest_testnodedown(worker, None)
+        assert_that(_is_full_run(controller)).is_equal_to(not deselected)
+
     def test_worker_ships_touched_to_controller(self, monkeypatch):
         monkeypatch.setattr(snapshot_module, "_TOUCHED", {("/x/snap-a.json", "10")})
         config = SimpleNamespace(workeroutput={})
-        pytest_sessionfinish(SimpleNamespace(config=config), 0)
+        _finish_snapshots(SimpleNamespace(config=config), 0)
         assert_that(config.workeroutput["assertpy_touched"]).is_equal_to([["/x/snap-a.json", "10"]])
 
     def test_testnodedown_collects_worker_touches(self):
@@ -2374,7 +2480,7 @@ class TestSnapshotOrphans:
             _assertpy_failures=[("t.py::test_x", [Observation(Signature(True, "a.b", (("key", "'a'"),)), "1", "2")])],
             _assertpy_failure_count=4,
         )
-        pytest_sessionfinish(SimpleNamespace(config=config), 0)
+        _finish_snapshots(SimpleNamespace(config=config), 0)
         assert_that(config.workeroutput["assertpy_failure_count"]).is_equal_to(4)
         assert_that(config.workeroutput["assertpy_failures"][0][0]).is_equal_to("t.py::test_x")
 
@@ -2395,24 +2501,27 @@ class TestSnapshotOrphans:
         snapshot_module._prune_sub_key_orphans([(snapname, "30")])
         assert_that(locked).is_equal_to([snapname])
 
+    @pytest.mark.parametrize("flag", ["--lf", "--ff", "--ignore=other", "--ignore-glob=test_*.py", "tests"])
+    def test_selection_is_read_from_pytests_own_options(self, pytestconfig, flag):
+        options = pytestconfig._parser.parse([flag])
+        assert_that(_is_full_run(SimpleNamespace(option=options))).is_false()
+
     def test_is_full_run_variants(self):
         def config(**opt):
-            base = {"keyword": "", "markexpr": "", "last_failed": False, "failed_first": False, "file_or_dir": []}
+            base = {"keyword": "", "markexpr": "", "file_or_dir": []}
             return SimpleNamespace(option=SimpleNamespace(**{**base, **opt}))
 
         assert_that(_is_full_run(config())).is_true()
         assert_that(_is_full_run(config(keyword="k"))).is_false()
         assert_that(_is_full_run(config(markexpr="m"))).is_false()
-        assert_that(_is_full_run(config(last_failed=True))).is_false()
-        assert_that(_is_full_run(config(failed_first=True))).is_false()
         assert_that(_is_full_run(config(file_or_dir=["tests/test_x.py::test_a"]))).is_false()
-        assert_that(_is_full_run(config(file_or_dir=["tests/test_x.py"]))).is_true()
+        assert_that(_is_full_run(config(file_or_dir=["tests/test_x.py"]))).is_false()
 
     def test_sessionfinish_no_touches_is_quiet(self, monkeypatch):
         monkeypatch.setattr(snapshot_module, "_TOUCHED", set())
         pytest_plugin._controller_touched.clear()
         reporter = MagicMock()
-        pytest_sessionfinish(SimpleNamespace(config=_controller_config(reporter)), 0)
+        _finish_snapshots(SimpleNamespace(config=_controller_config(reporter)), 0)
         reporter.write_line.assert_not_called()
 
     def test_sessionfinish_no_orphans_is_quiet(self, tmp_path, monkeypatch):
@@ -2421,7 +2530,7 @@ class TestSnapshotOrphans:
             json.dump({"10": 1}, handle)
         monkeypatch.setattr(snapshot_module, "_TOUCHED", {(snapname, "10")})
         reporter = MagicMock()
-        pytest_sessionfinish(SimpleNamespace(config=_controller_config(reporter)), 0)
+        _finish_snapshots(SimpleNamespace(config=_controller_config(reporter)), 0)
         reporter.write_line.assert_not_called()
 
     def test_reports_sub_key_orphan_without_pruning(self, tmp_path, monkeypatch):
@@ -2432,7 +2541,7 @@ class TestSnapshotOrphans:
         monkeypatch.setattr(snapshot_module, "_UPDATE_ALL", False)
         monkeypatch.delenv("ASSERTPY_SNAPSHOT_UPDATE", raising=False)
         reporter = MagicMock()
-        pytest_sessionfinish(SimpleNamespace(config=_controller_config(reporter)), 0)
+        _finish_snapshots(SimpleNamespace(config=_controller_config(reporter)), 0)
         text = " ".join(str(call) for call in reporter.write_line.call_args_list)
         assert_that(text).contains("::30").contains("full run to remove")
         assert_that(json.loads((tmp_path / "snap-mod.json").read_text())).contains_key("30")
@@ -2449,7 +2558,7 @@ class TestSnapshotOrphans:
         monkeypatch.setattr(snapshot_module, "_UPDATE_ALL", False)
         monkeypatch.delenv("ASSERTPY_SNAPSHOT_UPDATE", raising=False)
         reporter = MagicMock()
-        pytest_sessionfinish(SimpleNamespace(config=_controller_config(reporter)), 0)
+        _finish_snapshots(SimpleNamespace(config=_controller_config(reporter)), 0)
         text = " ".join(call.args[0] for call in reporter.write_line.call_args_list)
         assert_that(text).contains(f"remove): {os.path.join('__snapshots', 'snap-mod.json')}::30")
         assert_that(text).contains(f"remove): {outside}::30")
@@ -2461,7 +2570,7 @@ class TestSnapshotOrphans:
         monkeypatch.setattr(snapshot_module, "_TOUCHED", {(snapname, "10")})
         monkeypatch.setattr(snapshot_module, "_UPDATE_ALL", True)
         reporter = MagicMock()
-        pytest_sessionfinish(SimpleNamespace(config=_controller_config(reporter, full=True)), 0)
+        _finish_snapshots(SimpleNamespace(config=_controller_config(reporter, full=True)), 0)
         text = " ".join(str(call) for call in reporter.write_line.call_args_list)
         assert_that(text).contains("removed")
         assert_that(json.loads((tmp_path / "snap-mod.json").read_text())).does_not_contain_key("30")
@@ -2473,7 +2582,7 @@ class TestSnapshotOrphans:
         monkeypatch.setattr(snapshot_module, "_TOUCHED", {(snapname, "10")})
         monkeypatch.setattr(snapshot_module, "_UPDATE_ALL", True)
         reporter = MagicMock()
-        pytest_sessionfinish(SimpleNamespace(config=_controller_config(reporter, full=False)), 0)
+        _finish_snapshots(SimpleNamespace(config=_controller_config(reporter, full=False)), 0)
         assert_that(json.loads((tmp_path / "snap-mod.json").read_text())).contains_key("30")
 
     def test_no_prune_on_nodeid_selected_run(self, tmp_path, monkeypatch):
@@ -2484,11 +2593,11 @@ class TestSnapshotOrphans:
         monkeypatch.setattr(snapshot_module, "_UPDATE_ALL", True)
         reporter = MagicMock()
         option = SimpleNamespace(
-            keyword="", markexpr="", last_failed=False, failed_first=False, file_or_dir=["tests/test_mod.py::test_a"]
+            keyword="", markexpr="", lf=False, failedfirst=False, file_or_dir=["tests/test_mod.py::test_a"]
         )
         pluginmanager = SimpleNamespace(get_plugin=lambda name: reporter if name == "terminalreporter" else None)
         config = SimpleNamespace(option=option, pluginmanager=pluginmanager, rootpath=pathlib.Path.cwd())
-        pytest_sessionfinish(SimpleNamespace(config=config), 0)
+        _finish_snapshots(SimpleNamespace(config=config), 0)
         assert_that(json.loads((tmp_path / "snap-mod.json").read_text())).contains_key("30")
 
     def test_whole_file_orphan_is_report_only_even_under_update(self, tmp_path, monkeypatch):
@@ -2500,7 +2609,7 @@ class TestSnapshotOrphans:
         monkeypatch.setattr(snapshot_module, "_TOUCHED", {(live, "10")})
         monkeypatch.setattr(snapshot_module, "_UPDATE_ALL", True)
         reporter = MagicMock()
-        pytest_sessionfinish(SimpleNamespace(config=_controller_config(reporter, full=True)), 0)
+        _finish_snapshots(SimpleNamespace(config=_controller_config(reporter, full=True)), 0)
         assert_that(os.path.isfile(dead)).is_true()
         text = " ".join(str(call) for call in reporter.write_line.call_args_list)
         assert_that(text).contains("obsolete snapshot file")
@@ -2899,6 +3008,8 @@ def _clean_registries(monkeypatch):
     monkeypatch.setattr(snapshot_module, "_WARNED", set())
     monkeypatch.setattr(snapshot_module, "_TOUCHED", set())
     monkeypatch.setattr(snapshot_module, "_CURRENT_NODE", "test_mod.py::test_a")
+    monkeypatch.setattr(pytest_plugin, "_controller_touched", set())
+    monkeypatch.setattr(pytest_plugin, "_controller_lost_workers", [0])
     pytest_plugin._controller_accesses.clear()
     yield
     pytest_plugin._controller_accesses.clear()
@@ -3796,7 +3907,7 @@ class TestTheSnapshotReportNamesItself:
         monkeypatch.setattr(snapshot_module, "_UPDATE_ALL", False)
         monkeypatch.delenv("ASSERTPY_SNAPSHOT_UPDATE", raising=False)
         reporter = MagicMock()
-        pytest_sessionfinish(SimpleNamespace(config=_controller_config(reporter)), 0)
+        _finish_snapshots(SimpleNamespace(config=_controller_config(reporter)), 0)
         lines = [call.args[0] for call in reporter.write_line.call_args_list]
         assert_that(lines[0]).described_as("held off the run's output by a blank line").is_empty()
         assert_that(lines).contains("assertpy snapshots:")

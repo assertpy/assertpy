@@ -934,6 +934,30 @@ def test_nested_include_compares_only_listed_leaves(base, data):
     assert_that(base).is_equal_to(right, include=list(included))
 
 
+@settings(deadline=None)
+@given(
+    rows=st.lists(st.tuples(st.booleans(), st.integers(0, 2)), min_size=1, max_size=6),
+    include=st.permutations(["status", ("user", "id"), ("user", "name")]),
+    selector=st.sampled_from(["user", re.compile("^user$"), dict]),
+    tolerance=st.sampled_from([None, 0.5, 1.0]),
+)
+def test_missing_includes_are_prerequisites_even_after_a_difference(rows, include, selector, tolerance):
+    """A missing path rules out both verdicts, wherever it occurs in the sequence or the selector."""
+    actual = [
+        {"status": delta, "user": {"name": "Ada", "id": 1} if present else {"name": "Ada"}} for present, delta in rows
+    ]
+    expected = [{"status": 0, "user": {"name": "Ada", "id": 1}} for _ in rows]
+    complete = all(present for present, _ in rows)
+    equal = all(delta <= (tolerance or 0) for _, delta in rows)
+    paths = [(selector, "id") if path == ("user", "id") else path for path in include]
+    options = {"include": paths, "tolerance": tolerance}
+    positive = assert_that(actual).check().is_equal_to(expected, **options)
+    negative = assert_that(actual).check().not_.is_equal_to(expected, **options)
+    assert_that(positive.passed).is_equal_to(complete and equal)
+    assert_that(negative.passed).is_equal_to(complete and not equal)
+    assert_that(match.equal_to(expected, **options).matches(actual)).is_equal_to(complete and equal)
+
+
 _json_atoms = st.none() | st.booleans() | st.integers() | st.floats() | st.text()
 _json = st.recursive(_json_atoms, lambda children: st.lists(children) | st.dictionaries(_keys, children), max_leaves=20)
 

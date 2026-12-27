@@ -683,6 +683,16 @@ def test_a_decimal_and_a_numpy_integer_as_keys_or_elements_answer_as_the_int_doe
     assert_that(_KEYED_ASKED[asked](held, item)).is_equal_to(expected)
 
 
+def test_equivalent_decimal_and_numpy_keys_share_their_included_paths():
+    (amount, integer), _ = _decimal_and_int64("5", decimal_first=True)
+    actual = {integer: {"id": 1, "price": 2, "extra": 3}}
+    selected = [(amount, "id"), (integer, "price")]
+    assert_that(actual).is_equal_to({integer: {"id": 1, "price": 2}}, include=selected)
+    outcome = assert_that(actual).check().is_equal_to({integer: {"id": 1, "price": 4}}, include=selected)
+    assert_that(outcome.passed).is_false()
+    assert_that(outcome.message).contains("price").does_not_contain("extra")
+
+
 class _InvertedSet(set):
     __eq__ = set.__ne__
 

@@ -712,6 +712,21 @@ class TestTheDialectFollowsTheVersion:
             },
         }
 
+    @pytest.mark.parametrize("whole", [False, True])
+    def test_percent_encoded_path_keeps_its_own_schema(self, whole):
+        spec = self._spec("3.1.0")
+        paths = spec["paths"]
+        paths["/files%3Areport"] = paths.pop("/x")
+        schema = paths["/files%3Areport"]["get"]["responses"]["200"]["content"]["application/json"]["schema"]
+        if whole:
+            schema["$schema"] = "https://json-schema.org/draft/2020-12/schema"
+        paths["/files:report"] = copy.deepcopy(paths["/files%3Areport"])
+        paths["/files:report"]["get"]["responses"]["200"]["content"]["application/json"]["schema"]["const"] = "other"
+
+        assert_that("only-this").conforms_to_openapi(spec, "/files%3Areport", "get")
+        with pytest.raises(AssertionError):
+            assert_that("other").conforms_to_openapi(spec, "/files%3Areport", "get")
+
     @pytest.mark.parametrize("version", ["3.1.0", "3.2.0"])
     def test_a_2020_12_keyword_is_read(self, version):
         outcome = assert_that("other").check().conforms_to_openapi(self._spec(version), "/x", "get", status=200)

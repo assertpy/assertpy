@@ -45,6 +45,13 @@ def test_is_equal_to_nested_pass(benchmark):
     benchmark(lambda: assert_that(left).is_equal_to(right))
 
 
+def test_is_equal_to_nested_include(benchmark):
+    left, right = _records(200), _records(200)
+    selected = [("profile", "score"), ("profile", "city"), "name"]
+    right[-1]["profile"]["age"] += 1
+    benchmark(lambda: assert_that(left).is_equal_to(right, include=selected))
+
+
 def test_is_equal_to_nested_diff(benchmark):
     left, right = _records(200), _records(200)
     right[199]["profile"]["city"] = "changed"

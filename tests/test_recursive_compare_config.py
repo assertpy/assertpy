@@ -2,9 +2,12 @@ import copy
 import dataclasses
 import datetime
 import decimal
+import gc
+import pickle
 import re
 import types
 import uuid
+import weakref
 from collections import OrderedDict, UserDict, namedtuple
 from dataclasses import dataclass
 from typing import ClassVar
@@ -158,6 +161,46 @@ class TestToleranceNested:
 
 
 class TestComparators:
+    @pytest.mark.parametrize("options", [{"ignore": "timestamp"}, {"include": "id"}])
+    def test_a_row_comparator_still_decides_under_a_key_filter(self, options):
+        actual = [{"id": True, "timestamp": 10}]
+        expected = [{"id": 1, "timestamp": 20}]
+
+        def same_id_type(left, right):
+            return type(left["id"]) is type(right["id"])
+
+        options = {**options, "comparators": {dict: same_id_type}}
+        with pytest.raises(AssertionFailure):
+            assert_that(actual).is_equal_to(expected, **options)
+        assert_that(match.equal_to(expected, **options).matches(actual)).is_false()
+
+    def test_a_comparator_sees_the_original_record_and_can_accept_an_unequal_pair(self):
+        actual, expected = [Pair(1, "one")], [Pair(2, "two")]
+        options = {"ignore": "b", "comparators": {Pair: lambda left, right: left.b == "one" and right.b == "two"}}
+        assert_that(actual).is_equal_to(expected, **options)
+        assert_that(match.equal_to(expected, **options).matches(actual)).is_true()
+
+    def test_a_row_comparator_gets_both_originals_in_a_diff_of_different_lengths(self):
+        actual = [{"id": 1, "time": 10}]
+        expected = [{"id": 2, "time": 10}, {"id": 3, "time": 20}]
+        options = {"ignore": "time", "comparators": {dict: lambda left, right: left["time"] == right["time"]}}
+        with pytest.raises(AssertionFailure) as caught:
+            assert_that(actual).is_equal_to(expected, **options)
+        assert_that([entry.path for entry in caught.value.diff.entries]).is_equal_to(["[1]"])
+        assert_that(match.equal_to(expected, **options).matches(actual)).is_false()
+
+    def test_a_nested_comparator_receives_actual_first_even_when_rendering_expected(self):
+        actual = {"user": {"id": 1, "actual": 10}}
+        expected = {"user": {"id": 2, "expected": 20}}
+        options = {
+            "include": ("user", "id"),
+            "comparators": {"user": lambda left, right: left["actual"] == right["expected"]},
+        }
+        with pytest.raises(AssertionFailure) as caught:
+            assert_that(actual).is_equal_to(expected, **options)
+        assert_that([entry.path for entry in caught.value.diff.entries]).is_equal_to(["user"])
+        assert_that(match.equal_to(expected, **options).matches(actual)).is_false()
+
     def test_type_comparator_passes(self):
         assert_that([1, 2]).is_equal_to([10, 20], comparators={int: lambda actual, expected: True})
 
@@ -307,8 +350,125 @@ class TestConfigValidation:
 
 
 class TestRegexTypeIgnoreInclude:
+    def test_a_type_path_matches_the_record_class_before_field_projection(self):
+        actual = _Holder(_Reading(1, 10))
+        expected = _Holder(_Reading(2, 10))
+        with pytest.raises(AssertionFailure) as caught:
+            assert_that(actual).is_equal_to(expected, include=(_Reading, "value"))
+        assert_that([entry.path for entry in caught.value.diff.entries]).is_equal_to(["value.value"])
+
+    def test_comparator_sources_do_not_travel_with_the_reported_fields(self):
+        actual = _Holder(_Reading(1, lambda: None))
+        source = weakref.ref(actual.value)
+        expected = _Holder(_Reading(2, lambda: None))
+        options = {"comparators": {_Reading: lambda left, right: left.value == right.value}}
+        outcome = assert_that(actual).check().is_equal_to(expected, include="value", **options)
+        assert_that(outcome.passed).is_false()
+        assert_that(pickle.loads(pickle.dumps(outcome.actual))).is_equal_to({"value": {"value": 1}})
+        del actual
+        gc.collect()
+        assert_that(source()).is_none()
+
+    @pytest.mark.parametrize("value", [1, 2])
+    def test_a_reusable_matcher_releases_each_comparators_inputs(self, value):
+        predicate = match.equal_to(
+            _Holder(_Reading(1, 10)),
+            include="value",
+            comparators={_Reading: lambda left, right: left.value == right.value},
+        )
+        actual = _Holder(_Reading(value, 20))
+        source = weakref.ref(actual.value)
+        assert_that(predicate.matches(actual)).is_equal_to(value == 1)
+        del actual
+        gc.collect()
+        assert_that(source()).is_none()
+        assert_that(predicate.matches(_Holder(_Reading(1, 30)))).is_true()
+
+    @pytest.mark.parametrize("sequence", [False, True])
+    def test_a_filtered_record_never_becomes_a_dict_for_a_comparator(self, sequence):
+        actual, expected = _Holder(_Reading(1, 10)), _Holder(_Reading(2, 10))
+        if sequence:
+            actual, expected = [actual], [expected]
+        with pytest.raises(AssertionFailure) as caught:
+            assert_that(actual).is_equal_to(
+                expected, include=("value", "value"), comparators={dict: lambda *_: pytest.fail("unexpected dict")}
+            )
+        (entry,) = caught.value.diff.entries
+        assert_that(entry.path).is_equal_to("[0].value.value" if sequence else "value.value")
+
+    @pytest.mark.parametrize("selector", [re.compile("^user"), dict])
+    def test_each_match_must_have_the_rest_of_the_include_path(self, selector):
+        actual = {"user1": {"id": 1}, "user2": {}, "other": 1}
+        expected = {"user1": {"id": 2}, "user2": {}, "other": 1}
+        path = (selector, "id")
+        for check in (assert_that(actual).check(), assert_that(actual).check().not_):
+            outcome = check.is_equal_to(expected, include=path)
+            assert_that(outcome.message).contains("did not include key <id>")
+        assert_that(match.equal_to(actual, include=path).matches(actual)).is_false()
+
+    @pytest.mark.parametrize("selector", [re.compile("^user"), dict])
+    def test_overlapping_include_paths_select_the_same_fields_for_comparison_and_diff(self, selector):
+        actual = {"users": {"user1": {"id": 1, "name": "Ada", "extra": 2}, "user2": {"id": 3, "extra": 4}}, "x": 42}
+        expected = {"users": {"user1": {"id": 1, "name": "Ada"}, "user2": {"id": 3}}}
+        paths = [("users", selector, "id"), ("users", "user1", "name")]
+        assert_that(actual).is_equal_to(expected, include=paths)
+        assert_that(match.equal_to(expected, include=paths).matches(actual)).is_true()
+        expected["users"]["user1"]["name"] = "Bea"
+        expected["users"]["user2"]["id"] = 4
+        with pytest.raises(AssertionFailure) as caught:
+            assert_that(actual).is_equal_to(expected, include=paths)
+        assert_that({entry.path for entry in caught.value.diff.entries}).is_equal_to(
+            {"users.user1.name", "users.user2.id"}
+        )
+
     def test_ignore_by_regex(self):
         assert_that({"_id": 1, "name": "a"}).is_equal_to({"_id": 999, "name": "a"}, ignore=re.compile(r"^_"))
+
+    def test_a_type_and_literal_select_the_same_fields_in_both_directions(self):
+        ordered = {"row": OrderedDict(id=1, name="Ada")}
+        plain = {"row": {"id": 2, "name": "Ada"}}
+        paths = [(OrderedDict, "id"), ("row", "name")]
+        for actual, expected in ((ordered, plain), (plain, ordered)):
+            with pytest.raises(AssertionFailure) as caught:
+                assert_that(actual).is_equal_to(expected, include=paths)
+            (entry,) = caught.value.diff.entries
+            assert_that(entry.path).is_equal_to("row.id")
+            assert_that(entry.absent).is_none()
+            assert_that(entry.actual).is_equal_to(actual["row"]["id"])
+            assert_that(entry.expected).is_equal_to(expected["row"]["id"])
+            assert_that(match.equal_to(expected, include=paths).matches(actual)).is_false()
+
+    @pytest.mark.parametrize("earlier_difference", [False, True])
+    @pytest.mark.parametrize("expected_has_id", [False, True])
+    def test_a_type_path_contributed_by_the_other_side_still_requires_the_key(
+        self, earlier_difference, expected_has_id
+    ):
+        paths = [(OrderedDict, "id"), ("row", "name")]
+        actual = {"row": {"name": "Ada"}}
+        expected = {"row": OrderedDict(name="Ada")}
+        if expected_has_id:
+            expected["row"]["id"] = 1
+        if earlier_difference:
+            actual, expected = [{"row": {"name": "A"}}, actual], [{"row": {"name": "B"}}, expected]
+        for check in (assert_that(actual).check(), assert_that(actual).check().not_):
+            result = check.is_equal_to(expected, include=paths)
+            assert_that(result.passed).is_false()
+            assert_that(result.message).contains("did not include key <id>")
+        assert_that(match.equal_to(expected, include=paths).matches(actual)).is_false()
+
+    def test_an_absent_counterpart_does_not_contribute_a_none_type_path(self):
+        actual = {"row": {"name": "Ada"}}
+        paths = [(type(None), "id"), ("row", "name")]
+        assert_that(actual).not_.is_equal_to({}, include=paths)
+        with pytest.raises(AssertionFailure, match="did not include key <id>"):
+            assert_that(actual).not_.is_equal_to({"row": None}, include=paths)
+
+    def test_an_ignore_path_leaves_only_the_named_fields_out_of_the_diff(self):
+        actual = {"user": {"id": 1, "time": 1}, "other": {"time": 1}}
+        expected = {"user": {"id": 2, "time": 2}, "other": {"time": 2}}
+        with pytest.raises(AssertionFailure) as caught:
+            assert_that(actual).is_equal_to(expected, ignore=(re.compile("^user"), "time"))
+        assert_that({entry.path for entry in caught.value.diff.entries}).is_equal_to({"user.id", "other.time"})
 
     def test_ignore_by_regex_still_catches_real_diff(self):
         with pytest.raises(AssertionFailure):
@@ -323,11 +483,35 @@ class TestRegexTypeIgnoreInclude:
     def test_include_by_type(self):
         assert_that({"x": 1, "n": "a"}).is_equal_to({"x": 1, "n": "different"}, include=int)
 
+    def test_a_pattern_selects_matching_names_without_requiring_a_literal_key(self):
+        rows = {"account": {"id": 1, "name": "first"}, "other": "a"}
+        paths = [("account", "id"), ("account", "name"), (re.compile("^absent"), "id")]
+        assert_that(rows).is_equal_to({"account": {"id": 1, "name": "first"}}, include=paths)
+        with pytest.raises(AssertionFailure, match="did not include key <name>"):
+            assert_that({"account": {"id": 1}}).not_.is_equal_to(rows, include=paths)
+
     def test_include_regex_no_match_does_not_report_missing(self):
         assert_that({"b": 1}).is_equal_to({"b": 1}, include=re.compile(r"^a"))
 
 
 class TestDiffMessageConsistency:
+    def test_a_filtered_nested_sequence_uses_index_pairs_in_the_verdict_and_the_diff(self):
+        actual, expected = {"rows": [1, 2, 3, 4]}, {"rows": [0, 1, 2, 3, 4]}
+        seen = set()
+
+        def same_number(left, right):
+            seen.add((left, right))
+            return left == right
+
+        options = {"include": "rows", "comparators": {int: same_number}}
+        with pytest.raises(AssertionFailure) as caught:
+            assert_that(actual).is_equal_to(expected, **options)
+        assert_that(match.equal_to(expected, **options).matches(actual)).is_false()
+        assert_that(seen).is_equal_to({(1, 0), (2, 1), (3, 2), (4, 3)})
+        assert_that([entry.path for entry in caught.value.diff.entries]).is_equal_to(
+            ["rows[0]", "rows[1]", "rows[2]", "rows[3]", "rows[4]"]
+        )
+
     def test_tolerated_leaf_absent_from_diff_and_message(self):
         with pytest.raises(AssertionFailure) as exc_info:
             assert_that({"a": 1.0, "b": 5}).is_equal_to({"a": 1.0001, "b": 9}, tolerance=0.001)
@@ -1301,6 +1485,15 @@ class TestAnOptionOnlyRelaxesTheLeaves:
     With any option the verdict came from the structural walk, which compared parts: a list against a
     tuple, or two dataclasses of different classes, had no differing part and passed.
     """
+
+    @pytest.mark.parametrize("options", _OPTIONS)
+    def test_a_path_reaches_a_field_the_records_own_equality_ignores(self, options):
+        actual, expected = {"item": _ByTotal(1, "red")}, {"item": _ByTotal(1, "blue")}
+        settings = {**options, "include": ("item", "note")}
+        with pytest.raises(AssertionFailure) as caught:
+            assert_that(actual).is_equal_to(expected, **settings)
+        assert_that([entry.path for entry in caught.value.diff.entries]).is_equal_to(["item.note"])
+        assert_that(match.equal_to(expected, **settings).matches(actual)).is_false()
 
     @pytest.mark.parametrize("options", _OPTIONS)
     def test_a_list_is_not_a_tuple(self, options):

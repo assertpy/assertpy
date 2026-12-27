@@ -54,6 +54,7 @@ class _Stashing(Protocol):
     _assertpy_prev_layout: str
     _assertpy_cluster_minimum: int | None
     _assertpy_poll_threshold: float | None
+    _assertpy_partial_run: bool
     _assertpy_failed_ids: set[str]
     _assertpy_failure_count: int
     _assertpy_failures: list[tuple[str, list[_clustering.Observation]]]
@@ -469,6 +470,7 @@ def pytest_configure(config: pytest.Config) -> None:
     stashed._assertpy_failures = []
     stashed._assertpy_failure_count = 0
     stashed._assertpy_poll_threshold = _poll_threshold(_ini(config, "assertpy_poll_report"))
+    stashed._assertpy_partial_run = False
     # nothing reads the samples once the report is off, so stop paying for them at the poll site
     async_assertions._COLLECT_RETRIES = stashed._assertpy_poll_threshold is not None
     # save and restore rather than force back: the environment variable may have turned the guard on before import
@@ -602,6 +604,12 @@ def pytest_runtest_setup(item: pytest.Item) -> None:
     _report_dangling(item)
 
 
+def pytest_deselected(items: list[pytest.Item]) -> None:
+    """A selector, including one supplied by a plugin, left live tests out of this run."""
+    if items:
+        cast("_Stashing", items[0].config)._assertpy_partial_run = True
+
+
 def pytest_collectreport(report: pytest.CollectReport) -> None:
     """Note a collection that failed, which is red and never reaches a test report.
 
@@ -615,6 +623,8 @@ def pytest_collectreport(report: pytest.CollectReport) -> None:
     visible, which is what the session-level reference is for.
     """
     config = _session_config[0]
+    if config is not None and getattr(report, "outcome", None) == "skipped":
+        config._assertpy_partial_run = True
     if config is None or not report.failed or hasattr(config, "workeroutput"):
         # not on a worker: each collects the whole suite, so counting there made one broken module one result per worker
         return
@@ -633,6 +643,9 @@ def pytest_testnodedown(node: Any, error: object) -> None:
     if error is not None:
         _controller_lost_workers[0] += 1
     _collect_worker_failures(node, died=error is not None)
+    # Only workers see collection under xdist. An older worker cannot confirm that all tests were selected.
+    if _session_config[0] is not None and not getattr(node, "workeroutput", {}).get("assertpy_full_run"):
+        _session_config[0]._assertpy_partial_run = True
     touched = getattr(node, "workeroutput", {}).get("assertpy_touched")
     if touched:
         _controller_touched.update(tuple(item) for item in touched)
@@ -651,17 +664,21 @@ def pytest_testnodedown(node: Any, error: object) -> None:
 
 
 def _is_full_run(config) -> bool:
-    """Whether the run selected all tests (no ``-k`` / ``-m`` / ``--lf`` / ``--ff`` and no nodeid
-    selection).  Orphan detection is only reliable on a full run, since a deselected or nodeid-selected
-    live test would otherwise look obsolete."""
+    """Whether selection and execution left no known gaps in snapshot usage."""
     opt = config.option
-    if any("::" in str(arg) for arg in getattr(opt, "file_or_dir", None) or ()):
-        return False  # a nodeid selection (path::test) runs only a subset of a file's tests
+    invocation = getattr(config, "invocation_params", None)
+    # A helper's snapshot file may be shared by tests that never reached collection.
     return not (
-        getattr(opt, "keyword", "")
+        getattr(config, "_assertpy_partial_run", False)
+        or (invocation is not None and invocation.dir != config.rootpath)
+        or getattr(opt, "file_or_dir", None)
+        or getattr(opt, "ignore", None)
+        or getattr(opt, "ignore_glob", None)
+        or getattr(opt, "deselect", None)
+        or getattr(opt, "keyword", "")
         or getattr(opt, "markexpr", "")
-        or getattr(opt, "last_failed", False)
-        or getattr(opt, "failed_first", False)
+        or getattr(opt, "lf", False)
+        or getattr(opt, "failedfirst", False)
     )
 
 
@@ -771,10 +788,25 @@ def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
     _controller_inline.clear()
     for problem in _inline.apply_inline_records(rows, str(config.rootpath)):
         _fail_the_run(session, problem)
+
+
+@pytest.hookimpl(specname="pytest_sessionfinish", hookwrapper=True, trylast=True)
+def pytest_snapshot_sessionfinish(session: pytest.Session, exitstatus: int) -> Generator[None, Any, None]:
+    """Check after ordinary finish hooks and before xdist's outer wrapper sends the worker output."""
+    outcome = yield
+    config = session.config
+    failed = outcome.excinfo or exitstatus or getattr(session, "exitstatus", 0)
+    if hasattr(config, "workeroutput"):
+        cast("_Worker", config).workeroutput["assertpy_full_run"] = not failed and not getattr(
+            config, "_assertpy_partial_run", False
+        )
+        return
     touched = set(_snapshot._TOUCHED) | _controller_touched
     _controller_touched.clear()
-    if not touched or not _is_full_run(config):
-        # on a subset run the touched set is incomplete, so pruning would delete a live sibling
+    if not touched or failed or _controller_lost_workers[0]:
+        return
+    if not _is_full_run(config):
+        # On a subset run the touched set is incomplete, so pruning would delete a live sibling.
         return
     sub_orphans, whole_orphans = _snapshot._find_orphans(touched)
     if not sub_orphans and not whole_orphans:
@@ -1079,6 +1111,8 @@ _COLORED: Final = "_assertpy_colored"
 
 def pytest_runtest_logreport(report: pytest.TestReport) -> None:
     # every report passes here, on a worker and again on the controller, which rebuilds the representation
+    if _session_config[0] is not None and getattr(report, "outcome", None) in ("skipped", "failed"):
+        _session_config[0]._assertpy_partial_run = True
     colored = vars(report).get(_COLORED)
     if colored and callable(getattr(report.longrepr, "addsection", None)):
         _color_when_drawn(report.longrepr, colored)

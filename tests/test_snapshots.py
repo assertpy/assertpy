@@ -6,7 +6,6 @@ import enum
 import functools
 import json
 import os
-import shutil
 import subprocess
 import sys
 import textwrap
@@ -24,7 +23,6 @@ from assertpy import (
     _snapshot_codec,
     assert_that,
     assert_warn,
-    fail,
     match,
     register_snapshot_serializer,
     soft_assertions,
@@ -38,19 +36,14 @@ class Color(enum.Enum):
     GREEN = 2
 
 
-# first pass re-captures every snapshot; the capture warnings are pinned in TestSnapshotCreatedWarning
-@pytest.mark.filterwarnings("ignore::assertpy.snapshot.SnapshotCreatedWarning")
-@pytest.mark.parametrize("count", [1, 2])
-def test_snapshot_roundtrip_all_types(count):
-    # test runs twice
-    if count == 1:
-        # on first pass, delete old snapshots...so they are re-created and saved
-        if os.path.exists("__snapshots"):
-            shutil.rmtree("__snapshots")
-    if count == 2:
-        # on second pass, snapshots are loaded and checked
-        assert_that("__snapshots").exists().is_directory()
+def test_snapshot_roundtrip_all_types(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    with pytest.warns(SnapshotCreatedWarning):
+        _snapshot_all_types(recording=True)
+    _snapshot_all_types(recording=False)
 
+
+def _snapshot_all_types(*, recording):
     assert_that(None).snapshot()
 
     assert_that(True).snapshot()
@@ -119,14 +112,9 @@ def test_snapshot_roundtrip_all_types(count):
     assert_that(foo).snapshot()
     assert_that(foo2).snapshot()
 
-    try:
+    mismatch = r"Expected .* to be equal to .*test_snapshots\.Bar.*but was not\."
+    with contextlib.nullcontext() if recording else pytest.raises(AssertionFailure, match=mismatch):
         assert_that(bar).snapshot()
-        if count == 2:
-            fail("should have raised error")
-    except AssertionError as ex:
-        assert_that(str(ex)).contains("Expected ").contains(" to be equal to ").contains("test_snapshots.Bar").contains(
-            ", but was not."
-        )
 
     assert_that(
         {

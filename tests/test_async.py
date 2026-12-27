@@ -132,6 +132,42 @@ _DURATION_SPELLINGS = {
 }
 
 
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_a_soft_block_collects_only_the_final_result_of_a_poll(asynchronous):
+    attempts = iter([1, 2])
+
+    def probe():
+        assert_that(next(attempts)).is_equal_to(2)
+        return "ready"
+
+    async def delayed():
+        await asyncio.sleep(0)
+        return probe()
+
+    with pytest.raises(AssertionFailure) as caught, soft_assertions() as collector, collector.group("outer"):
+        soft_fail("before")
+        if asynchronous:
+            asyncio.run(assert_that(delayed).eventually(timeout=1, interval=0).is_equal_to("ready"))
+        else:
+            assert_that(probe).eventually_sync(timeout=1, interval=0).is_equal_to("ready")
+        soft_fail("after")
+    assert_that(list(attempts)).is_empty()
+    assert_that([failure.group for failure in caught.value.failures]).is_equal_to(["outer", "outer"])
+
+
+def test_a_probe_can_collect_its_own_failures_without_replacing_the_callers_block():
+    def probe():
+        with soft_assertions():
+            soft_fail("probe failed")
+
+    with pytest.raises(AssertionFailure) as caught, soft_assertions():
+        assert_that(probe).eventually_sync(timeout=0).is_none()
+        soft_fail("after the poll")
+    timeout, after = caught.value.failures
+    assert_that(timeout.message).contains("condition not met", "probe failed")
+    assert_that(after.message).contains("after the poll")
+
+
 class TestPollDurations:
     """A timeout or interval is refused where it is given, never inside the loop that uses it.
 

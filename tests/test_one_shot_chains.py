@@ -221,7 +221,8 @@ class TestNoAssertionReadsBesideTheBuilder:
     walks nothing, and the two answers part.  Asked of every public assertion with every argument shape here.
     """
 
-    def test_every_assertion_that_reads_answers_alike_when_asked_twice(self, request):
+    def test_every_assertion_that_reads_answers_alike_when_asked_twice(self, request, tmp_path, monkeypatch):
+        monkeypatch.chdir(tmp_path)  # the sweep also calls snapshot() with explicit IDs
         read, parted, through_equality = set(), [], set()
         # the second run of items holds one twice, which the assertions about duplicates tell from a run of none
         shapes = itertools.product(_NAMES, _ARGUMENTS, _KEYWORDS, [(1, 2, 3), (1, 1, 2)])

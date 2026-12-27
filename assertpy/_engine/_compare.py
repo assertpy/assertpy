@@ -27,6 +27,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, cast
 
 from ._introspection import (
+    TakenApart,
     as_held,
     definition_of,
     eq_keyed,
@@ -47,6 +48,7 @@ from ._ordering import (
     held_key,
     holds,
     integral_kind,
+    member,
     numpy_duration,
     numpy_float,
     python_number,
@@ -117,10 +119,22 @@ class _CompareConfig:
     strict_types: bool = False
     # read once for the whole comparison: a `numpy` duration measures only another
     duration: bool = False
+    # Under a key filter a comparator must see the same original pair on every walk, including nested sequences.
+    originals: dict[int, tuple[object, object]] | None = dataclasses.field(default=None, compare=False, repr=False)
+
+    @property
+    def positional(self) -> bool:
+        return self.originals is not None
+
+    def operand(self, value: object) -> object:
+        """The original argument of a comparator, including containers rebuilt around nested records."""
+        if self.originals and (pair := self.originals.get(id(value))) is not None:
+            return pair[1]
+        return as_held(value)
 
 
 def _build_compare_config(
-    tolerance, comparators, ignore_null=False, strict_types=False, rel=None
+    tolerance, comparators, ignore_null=False, strict_types=False, rel=None, *, filtered=False
 ) -> _CompareConfig | None:
     """Validate the ``is_equal_to`` comparison kwargs and build a config.
 
@@ -154,6 +168,7 @@ def _build_compare_config(
         ignore_null=ignore_null,
         strict_types=strict_types,
         duration=duration,
+        originals={} if filtered and comparators else None,
     )
 
 
@@ -672,7 +687,7 @@ def _resolve_comparator(actual, config: _CompareConfig, *, field):
     comparators = config.comparators
     if comparators is None:
         return None
-    actual = as_held(actual)
+    actual = config.operand(actual)
     if field is not None and not isinstance(field, type) and field in comparators:
         return comparators[field]
     if type(actual) in comparators:
@@ -835,7 +850,7 @@ def _node_decision(
             return "equal"  # a named field the expected side leaves None is not compared
         comparator = _resolve_comparator(actual, config, field=field)
         if comparator is not None:
-            agreed = verdict(comparator(as_held(actual), as_held(expected)), subject="the comparator")
+            agreed = verdict(comparator(config.operand(actual), config.operand(expected)), subject="the comparator")
             return "equal" if agreed else "leaf"
         if config.strict_types:
             if actual is expected and not at_root:
@@ -844,12 +859,12 @@ def _node_decision(
             if _types_differ(actual, expected):
                 # ahead of tolerance: how far apart is not the same as may differ in type
                 return "leaf"
-            if type(actual) not in _EQ_ATOMIC and _walked_equal(actual, expected):
-                # `[True] == [1]`: a container says nothing about the types inside it, so the walk keeps going.
-                # Its keys first: the walk descends keys into values, so `True` and `1` keys present the same
-                # values.  Asked of an equal pair alone: two that differ may differ only in a key left out.
-                # Not where a path leaves keys of this pair out: the walk asks the types of the keys it keeps
-                return "leaf" if not keys_left_out and _keyed_types_differ(actual, expected) else "strict"
+        if keys_left_out or (
+            config.strict_types and type(actual) not in _EQ_ATOMIC and _walked_equal(actual, expected)
+        ):
+            # A path asks for fields even when the record's own equality ignores them.
+            # Strict types also descends equal containers, checking the types of just the keys kept.
+            return "leaf" if not keys_left_out and _keyed_types_differ(actual, expected) else "strict"
         if (config.tolerance is not None or config.rel is not None) and (
             numpy_duration(as_held(actual)) and numpy_duration(as_held(expected))
             if config.duration
@@ -933,24 +948,22 @@ def _walked_equal(actual, expected) -> bool | None:
 def _spec_matches(key, value, specs) -> bool:
     """Return whether a dict ``key``/``value`` matches any ignore/include ``spec``.
 
-    A spec matches by exact key equality (today's behavior), by a compiled `re.Pattern` searched
-    against ``str(key)``, or by a ``type`` the ``value`` is an instance of.  Nested-path tuples never match
-    here - they are expanded by the recursion in `HelpersMixin._dict_not_equal()`.
+    A literal key follows dictionary lookup with the stored key on the left. A pattern matches
+    the key's text and a type matches the original field value.
     """
     for spec in specs:
-        if isinstance(spec, re.Pattern):
+        if type(spec) is str and type(key) is str:
+            if key == spec:
+                return True
+        elif isinstance(spec, re.Pattern):
             if spec.search(str(key)):
                 return True
         elif isinstance(spec, type):
-            if isinstance(value, spec):
+            matches = issubclass(value.kind, spec) if type(value) is TakenApart else isinstance(as_held(value), spec)
+            if matches:
                 return True
-        else:
-            try:
-                if spec == key:
-                    return True
-            except REFUSALS as refusal:
-                if equal_past(spec, key, refusal):
-                    return True
+        elif key is spec or member(spec, {key: None}, verify=False):
+            return True
     return False
 
 

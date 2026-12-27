@@ -999,6 +999,10 @@ _KEY_OPTIONS: dict[str, dict[str, Any]] = {
     "ignore, strict_types": {"ignore": "id", "strict_types": True},
     "ignore, tolerance": {"ignore": "id", "tolerance": 0.5},
     "include, comparators": {"include": "name", "comparators": {str: _same_case}},
+    "ignore, row comparator": {
+        "ignore": "id",
+        "comparators": {_Row: lambda left, right: isinstance(right, _Row) and left.id == right.id},
+    },
 }
 
 
@@ -1024,6 +1028,11 @@ class TestASequenceUnderAKeyOptionFailsOnce:
     """
 
     @settings(deadline=None, max_examples=600, suppress_health_check=[HealthCheck.too_slow])
+    @example(
+        pairs=[(_Row(1, "a"), _Row(2, "a")), (_Row(1, "a"), _Row(1, "b"))],
+        option="ignore, row comparator",
+        as_tuple=False,
+    )
     @given(
         pairs=st.lists(st.tuples(_ROWS, _ROWS) | _ROWS.map(lambda row: (row, row)), max_size=4),
         option=st.sampled_from(sorted(_KEY_OPTIONS)),

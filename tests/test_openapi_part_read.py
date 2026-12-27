@@ -433,6 +433,24 @@ class TestThePartAndTheWholeGiveOneVerdict:
         assert_that(_said(spec, {"id": "ord_7"})).is_equal_to((True, []))
 
 
+@settings(deadline=None)
+@given(
+    pieces=st.lists(
+        st.sampled_from(["/", "~", "~0", "~1", "%25", "%2F", "%7E", "%20", "%3A", "%E2%9C%93"]),
+        min_size=1,
+        max_size=5,
+    ),
+    version=st.sampled_from(["2.0", "3.0.3", "3.1.0", "3.2.0"]),
+)
+def test_the_operation_path_is_literal_in_both_reads(pieces, version):
+    path = "/files" + "".join(pieces)
+    spec = _document({"type": "integer"}, version)
+    spec["paths"][path] = spec["paths"].pop("/x")
+    for read in (_said, _of_the_whole):
+        assert_that(read(spec, 1, path)[0]).is_true()
+        assert_that(read(spec, "1", path)[0]).is_false()
+
+
 @settings(deadline=None, max_examples=1500, suppress_health_check=[HealthCheck.too_slow])
 @given(schema=_DRAFT_FOUR, value=_BODIES, version=st.sampled_from(["3.0.3", "2.0", "3.1.0"]))
 def test_the_part_gives_the_verdict_the_whole_gives(schema, value, version):

@@ -280,8 +280,10 @@ order: dict[str, Any] = response.json()
 paid = assert_that(order).satisfies(is_paid_order).value   # statically PaidOrder
 ```
 
-!!! warning "Checker support: not yet in PyCharm"
-    **ty, mypy, Pyright and Pyrefly** solve this narrowing today, so it works in VS Code / Pylance and in CI.
+!!! warning "Checker support"
+    **ty, mypy, Pyright and Pyrefly** support this narrowing in the versions tested in CI.
+    With **mypy 2.5.0**, the `dict[str, Any]` example above loses its narrowed type. Use mypy 2.4.1
+    if you rely on this inference. The project's type checks exclude 2.5.0.
 
     **PyCharm does not yet solve type variables through `TypeIs`.** There the result stays the
     un-narrowed type, and reading a narrowed-only member reports a false *Unresolved attribute

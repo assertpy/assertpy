@@ -203,7 +203,8 @@ rendered by the plugin as diff sections on the failure.
 - The section carries the values the assertion named. `failure.actual` always holds the value under test,
   but most messages open with it, so it is not repeated.
 - For a failed `is_equal_to()` under `ignore=` or `include=`, the rows are the compared views: without the
-  left-out keys, and a record as its fields. `failure.actual` stays the value you passed.
+  left-out keys, and a record as its fields. A comparator that takes a whole row or nested field gets
+  the original values, so the diff can show all their keys. `failure.actual` stays the value you passed.
 - Beside `tolerance=`, `comparators=`, `strict_types=` or `ignore_null=`, the rows are the two values.
 
 The comparison walks the whole object graph. For a huge payload where a few fields matter, assert on those:

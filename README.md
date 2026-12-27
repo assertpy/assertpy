@@ -1,9 +1,5 @@
 <p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/logo-dark.svg">
-    <source media="(prefers-color-scheme: light)" srcset="docs/logo.svg">
-    <img src="docs/logo.svg" alt="assertpy" width="280">
-  </picture>
+  <img src="docs/logo.svg" alt="assertpy" width="280">
   <br>
   <b>Fully typed fluent assertion library for Python</b>
 </p>

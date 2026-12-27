@@ -88,7 +88,7 @@ def key_specs_given(specs: object) -> bool:
     return specs is not None and not (isinstance(specs, (list, set, frozenset)) and not specs)
 
 
-def comparable_fields(obj: object) -> dict | None:
+def comparable_fields(obj: object, config: _CompareConfig | None = None) -> dict | None:
     """An object with introspectable fields as a dict of them, or ``None`` when it has no fields to compare.
 
     Dataclasses are converted by reference rather than through `dataclasses.asdict`, which deep-copies and
@@ -111,7 +111,7 @@ def comparable_fields(obj: object) -> dict | None:
     """
     through = _read_through(obj)
     if through is not None:
-        return cast("dict", _fields_through(obj, through))
+        return cast("dict", _fields_through(obj, through, config))
     if is_namedtuple(obj):
         return TakenApart(type(obj), obj._asdict())
     if issubclass(type(obj), BaseException):
@@ -239,21 +239,23 @@ def _of_its_class(node: dict) -> dict:
     return TakenApart(type(node), {})
 
 
-def _fields_through(node: object, through: frozenset[str]) -> Any:
+def _fields_through(node: object, through: frozenset[str], config: _CompareConfig | None = None) -> Any:
     """*node* taken apart (`_flattened`), and where that goes too deep to be a value that ends, taken apart once
     per value met (`_flattened_once`).
 
-    The second way is not the first one's price: remembering every value cost a fifth of a comparison under
-    ``ignore``, which a value that holds itself, or one nested deeper than the first way goes, now pays alone.
-    It also takes a frame a level where the first takes two, so it is tried where the first ran out of them.
+    Remembering every value cost a fifth of a comparison under ``ignore``. Only graphs that need it
+    and comparisons whose callbacks need the original containers pay that cost.
     """
-    try:
-        return _flattened(node, through)
-    except (_NestedTooDeepError, RecursionError):
-        memo: dict[int, Any] = {}
-        taken = _flattened_once(node, through, memo)
-        _mend(memo)
-        return taken
+    originals = config.originals if config is not None else None
+    if originals is None:
+        try:
+            return _flattened(node, through)
+        except (_NestedTooDeepError, RecursionError):
+            pass
+    memo: dict[int, Any] = {}
+    taken = _flattened_once(node, through, memo, originals)
+    _mend(memo)
+    return taken
 
 
 def _mend(memo: dict[int, Any]) -> None:
@@ -293,7 +295,20 @@ def _of_its_kind(node: Any, items: list) -> Any:
     return type(node)(*items) if hasattr(node, "_fields") else type(node)(item for item in items)
 
 
-def _flattened_once(node: Any, through: frozenset[str], memo: dict[int, Any]) -> Any:
+def _with_original(projection: Any, original: object, originals: dict[int, tuple[object, object]] | None) -> Any:
+    """Keep the source available to comparators without attaching it to the fields a failure exposes."""
+    if originals is not None:
+        # Holding the projection prevents id reuse across rows during this comparison.
+        originals[id(projection)] = (projection, original)
+    return projection
+
+
+def _flattened_once(
+    node: Any,
+    through: frozenset[str],
+    memo: dict[int, Any],
+    originals: dict[int, tuple[object, object]] | None = None,
+) -> Any:
     """`_flattened`, with each value taken apart once: met again, it is what it came apart into the first time.
 
     So a value that holds itself comes apart into fields that hold themselves, and the walk over them meets the
@@ -312,8 +327,8 @@ def _flattened_once(node: Any, through: frozenset[str], memo: dict[int, Any]) ->
         fields, compared_by = held
         taken = memo[id(node)] = TakenApart(type(node), {}, compared_by)
         for name, value in fields.items():
-            taken[name] = value if name in taken.compared_by else _flattened_once(value, through, memo)
-        return taken
+            taken[name] = value if name in taken.compared_by else _flattened_once(value, through, memo, originals)
+        return _with_original(taken, node, originals)
     if not issubclass(type(node), (list, tuple, dict)):
         return node
     # no generator: through one a level was three frames on Python 3.10, 331 levels deep against 496
@@ -322,17 +337,16 @@ def _flattened_once(node: Any, through: frozenset[str], memo: dict[int, Any]) ->
         rebuilt = memo[id(node)] = {} if type(node) is dict else _of_its_class(node)
         put = _put_into(rebuilt)
         for key, value in node.items():
-            put(rebuilt, key, _flattened_once(value, through, memo))
-        return rebuilt
-    if type(node) is list:
+            put(rebuilt, key, _flattened_once(value, through, memo, originals))
+    elif type(node) is list:
         rebuilt = memo[id(node)] = []
         for item in node:
-            rebuilt.append(_flattened_once(item, through, memo))
-        return rebuilt
-    memo[id(node)] = node
-    items = [_flattened_once(item, through, memo) for item in node]
-    rebuilt = memo[id(node)] = _of_its_kind(node, items)
-    return rebuilt
+            rebuilt.append(_flattened_once(item, through, memo, originals))
+    else:
+        memo[id(node)] = node
+        items = [_flattened_once(item, through, memo, originals) for item in node]
+        rebuilt = memo[id(node)] = _of_its_kind(node, items)
+    return _with_original(rebuilt, node, originals)
 
 
 def _held(node: Any, through: frozenset[str]) -> tuple[collections.abc.Mapping, collections.abc.Mapping | None] | None:
@@ -371,7 +385,7 @@ def _read_through(obj: object) -> frozenset[str] | None:
     return None
 
 
-def as_fields(value: object, beside: object = None) -> Any:
+def as_fields(value: object, beside: object = None, config: _CompareConfig | None = None) -> Any:
     """A dict or another mapping by its keys, anything else through `comparable_fields`.
 
     A dict *beside* a record taken apart all the way down is taken apart as deep.  Left as held, a record the
@@ -386,17 +400,17 @@ def as_fields(value: object, beside: object = None) -> Any:
     if not issubclass(type(value), dict):
         own = _read_through(value)
         if own is not None:
-            return _fields_through(value, own)
+            return _fields_through(value, own, config)
         return value if mapping_shaped(value, check_values=False) else comparable_fields(value)
     through = None if issubclass(type(beside), dict) else _read_through(beside)
     if through is None or _read_through(value) is not None:
         return value
-    return _fields_through(value, through)
+    return _fields_through(value, through, config)
 
 
-def fields_pair(value: object, other: object) -> tuple[Any, Any]:
+def fields_pair(value: object, other: object, config: _CompareConfig | None = None) -> tuple[Any, Any]:
     """Two values through their fields, each read beside the other (`as_fields`)."""
-    return as_fields(value, other), as_fields(other, value)
+    return as_fields(value, other, config), as_fields(other, value, config)
 
 
 def _plain_sequence(value: object) -> bool:
@@ -417,6 +431,20 @@ def include_specs(include: object) -> list:
 
 
 _NOT_DEFINED = object()
+
+
+def nested_specs(specs: list, key: object, value: object, other: object = _NOT_DEFINED) -> list[tuple]:
+    """The suffixes of all paths matching this field, including overlapping literal and pattern paths."""
+    return [
+        entry[1:]
+        for entry in specs
+        if type(entry) is tuple
+        and len(entry) > 1
+        and (
+            _spec_matches(key, value, (entry[0],))
+            or (other is not _NOT_DEFINED and isinstance(entry[0], type) and _spec_matches(key, other, (entry[0],)))
+        )
+    ]
 
 
 def _defined_on(cls: type, name: str) -> object:
@@ -583,6 +611,16 @@ class IncludeKeysMissingError(LookupError):
         self.includes = includes
         self.missing = missing
 
+    def message(self, format_items: Callable[[list], str]) -> str:
+        """The builder's prerequisite failure, naming all missing keys at the first incomplete level."""
+        keys_suffix = "" if len(self.includes) == 1 else "s"
+        missing_suffix = "" if len(self.missing) == 1 else "s"
+        names = [".".join(map(str, key)) if type(key) is tuple else key for key in self.includes]
+        return (
+            f"Expected <{_capped_format(self.mapping)}> to include key{keys_suffix} {format_items(names)},"
+            f" but did not include key{missing_suffix} {format_items(self.missing)}."
+        )
+
 
 def filtered_to_nothing(actual: object, expected: object, *, ignore: object, include: object) -> bool:
     """Whether ``ignore`` and ``include`` left none of the keys two mappings had to compare.
@@ -604,6 +642,109 @@ def missing_include_keys(mapping: MappingLike, includes: list) -> list:
     return [key for key in includes if not isinstance(key, (re.Pattern, type)) and not member(key, mapping)]
 
 
+class _Included:
+    """The names selected at one level and the paths continuing under them, shared by all rows."""
+
+    __slots__ = ("children", "names", "paths")
+
+    def __init__(self) -> None:
+        self.names: list = []
+        self.children: dict[Any, _Included] = {}
+        self.paths: list | None = None
+
+    @classmethod
+    def from_specs(cls, include: object) -> _Included:
+        root = cls()
+        if type(include) is str:
+            root.names.append(include)
+            return root
+        specs = normalize_key_specs(include, "include")
+        for spec in specs:
+            if type(spec) is not tuple:
+                root.names.append(spec)
+                continue
+            level = root
+            for key in spec[:-1]:
+                level.names.append(key)
+                if type(key) is not str:
+                    # Patterns and types match per row. User keys need the stored key on the left of ==.
+                    root.paths = specs
+                    root.names = include_specs(specs)
+                    root.children.clear()
+                    return root
+                child = level.children.get(key)
+                if child is None:
+                    child = level.children[key] = cls()
+                level = child
+            level.names.append(spec[-1])
+        return root
+
+    def child_for(self, key: object, value: object, other: object = _NOT_DEFINED) -> _Included | None:
+        if self.paths:
+            paths = nested_specs(self.paths, key, value, other)
+            return _Included.from_specs(paths) if paths else None
+        return lookup(self.children, key)[1] if self.children else None
+
+    def check(self, value: object, other: object = _NOT_DEFINED) -> type | None:
+        """Validate a row, returning its class only if that class alone determines all required names."""
+        pending: list[tuple[object, object, _Included]] = [(value, other, self)]
+        while pending:
+            item, counterpart, selected = pending.pop()
+            fields = item if type(item) is dict else _keyed(item, None)
+            if fields is None:
+                # A path ends at a value without fields, which is compared whole.
+                continue
+            missing = missing_include_keys(fields, selected.names)
+            if missing:
+                raise IncludeKeysMissingError(fields, selected.names, missing)
+            if selected.paths:
+                opposite = _keyed(counterpart, item) if counterpart is not _NOT_DEFINED else None
+                for key in reversed(list(fields)):
+                    field = cast("MappingLike", fields)[key]
+                    other_field = _NOT_DEFINED
+                    if opposite is not None:
+                        if not _spec_matches(key, field, selected.names):
+                            continue
+                        found, opposite_field = lookup(opposite, key)
+                        if found:
+                            other_field = opposite_field
+                    child = selected.child_for(key, field, other_field)
+                    if child is not None:
+                        pending.append((field, other_field, child))
+            elif selected.children:
+                for key, child in reversed(selected.children.items()):
+                    pending.append((lookup(fields, key)[1], _NOT_DEFINED, child))
+            elif selected is self and type(fields) is TakenApart and dataclasses.is_dataclass(type(item)):
+                return type(item)
+        return None
+
+
+def require_includes(actual: object, expected: object, include: object) -> _Included:
+    """Prepare the selector once and check every row before a shortcut can skip any required key."""
+    root = _Included.from_specs(include)
+
+    sequence = _plain_sequence(actual)
+    values = cast("list | tuple", actual) if sequence else (actual,)
+    if (
+        root.paths
+        and len(root.paths) > 1
+        and any(isinstance(key, type) for path in root.paths if type(path) is tuple for key in path[:-1])
+    ):
+        # An overlapping type path can contribute required keys from either side.
+        if not sequence:
+            root.check(actual, expected)
+            return root
+        others = iter(cast("list | tuple", expected) if _plain_sequence(expected) else ())
+        for value in values:
+            root.check(value, next(others, _NOT_DEFINED))
+        return root
+    checked_dataclass: type | None = None
+    for value in values:
+        if type(value) is not checked_dataclass:
+            checked_dataclass = root.check(value)
+    return root
+
+
 def mapping_differs(
     actual: object,
     expected: object,
@@ -614,9 +755,8 @@ def mapping_differs(
 ) -> bool:
     """Whether two dict-like values differ under the given filtering and compare config.
 
-    Normalization happens here rather than at the call sites, because the two spellings differ and the
-    difference is easy to get wrong: at one level an `include` of `("user", "session")` selects `user`,
-    while the recursion into `user` needs the whole path to strip its first segment from.
+    A sequence or matcher can pass a selector already checked against the actual values. For raw
+    specs, prepare it here so a difference cannot mask a missing key on another path.
 
     Walked on a list of frames as the structural diff is, `_Walk`, and for the same reasons: a mapping nested
     past Python's recursion limit is answered, and the pairs on the path are one set rather than a copy a level.
@@ -626,8 +766,12 @@ def mapping_differs(
     own level and a path loses a segment a level, so such a pair is neither put on the path nor found there.  The
     specs run out after the longest path, which is where that ends.
     """
+    if include is None or isinstance(include, _Included):
+        selected = include
+    else:
+        selected = require_includes(actual, expected, include) if key_specs_given(include) else None
     on_path: set[tuple[int, int]] = set()
-    opened = _mapping_opened(actual, expected, ignore, include, config, on_path, inside=False)
+    opened = _mapping_opened(actual, expected, ignore, selected, config, on_path, inside=False)
     if isinstance(opened, bool):
         return opened
     stack = [opened]
@@ -656,7 +800,7 @@ def _mapping_opened(
     actual: object,
     expected: object,
     ignore: object,
-    include: object,
+    include: _Included | None,
     config: _CompareConfig | None,
     on_path: set[tuple[int, int]],
     *,
@@ -669,8 +813,8 @@ def _mapping_opened(
     # one cast at the top beats a suppression on each of the six lookups below
     left = cast("MappingLike", actual)
     right = cast("MappingLike", expected)
-    ignoring, including = key_specs_given(ignore), key_specs_given(include)
-    pair = None if ignoring or including else (id(actual), id(expected))
+    ignoring = key_specs_given(ignore)
+    pair = None if ignoring or include is not None else (id(actual), id(expected))
     if pair in on_path:
         return False
 
@@ -683,14 +827,7 @@ def _mapping_opened(
                 raise
 
     ignores = ignore_specs(ignore) if ignoring else []
-    includes = include_specs(include) if including else []
-    # read once for the whole mapping: asked per key, a five-hundred path include normalised itself five
-    # hundred times.  After `include_specs`, so a one-shot iterable is still refused under its own name
-    nested_paths = ignore_specs(include) if including else []
-    if includes:
-        missing = missing_include_keys(left, includes)
-        if missing:
-            raise IncludeKeysMissingError(left, includes, missing)
+    includes = include.names if include is not None else []
     keys_in_actual = _kept_keys(left, ignores, includes)
     keys_in_expected = _kept_keys(right, ignores, includes)
     if not equals(keys_in_actual, keys_in_expected) or _order_differs(actual, expected, keys_in_actual):
@@ -711,7 +848,7 @@ def _mapping_opened(
         return True
     if pair is not None:
         on_path.add(pair)
-    keys = _differing_keys(left, right, keys_in_actual, ignores, nested_paths, config, on_path, ignoring, including)
+    keys = _differing_keys(left, right, keys_in_actual, ignores, include, config, on_path)
     return keys, pair
 
 
@@ -720,17 +857,12 @@ def _differing_keys(
     right: MappingLike,
     keys_in_actual: set,
     ignores: list,
-    nested_paths: list,
+    include: _Included | None,
     config: _CompareConfig | None,
     on_path: set[tuple[int, int]],
-    ignoring: bool,
-    including: bool,
 ) -> Iterator[bool | _KeysFrame]:
     """The keys of two mappings in turn: ``True`` where one differs, which ends the walk, or a mapping's frame."""
     keyed = keyed_names(left, right)
-    # under strict types the decision has to know whether a path goes on into the pair it is asked of
-    strict = config is not None and config.strict_types and (ignoring or including)
-    paths = [entry for entry in (*ignores, *nested_paths) if type(entry) is tuple] if strict else ()
     for key in keys_in_actual:
         if key in keyed:
             nested_left, nested_right = keyed_pair(left, right, key)
@@ -739,22 +871,15 @@ def _differing_keys(
                 nested_left, nested_right = left[key], right[key]
             except REFUSALS as refusal:
                 nested_left, nested_right = left[key], lookup(right, key, refusal)[1]
+        nested_ignore = nested_specs(ignores, key, nested_left, nested_right) if ignores else None
+        nested_include = include.child_for(key, nested_left, nested_right) if include is not None else None
         if config is not None:
-            keys_left_out = bool(paths) and any(equals(entry[0], key) for entry in paths)
+            keys_left_out = bool(nested_ignore) or nested_include is not None
             decision = _node_decision(nested_left, nested_right, config, field=key, keys_left_out=keys_left_out)
             if decision == "equal":
                 continue
             if decision == "leaf":
                 yield True
-        nested_ignore = (
-            [entry[1:] for entry in ignores if type(entry) is tuple and equals(entry[0], key)] if ignoring else None
-        )
-        # the nested half of an include keeps whole paths, and the level above already consumed the first segment
-        nested_include = (
-            [entry[1:] for entry in nested_paths if type(entry) is tuple and equals(entry[0], key)]
-            if including
-            else None
-        )
         nested = _nested_differs(
             nested_left, nested_right, ignore=nested_ignore, include=nested_include, config=config, on_path=on_path
         )
@@ -786,7 +911,7 @@ def _nested_differs(
     right: object,
     *,
     ignore: object,
-    include: object,
+    include: _Included | None,
     config: _CompareConfig | None,
     on_path: set[tuple[int, int]],
 ) -> bool | _KeysFrame:
@@ -796,19 +921,19 @@ def _nested_differs(
     """
     if mapping_shaped(left, check_values=False) and mapping_shaped(right, check_values=False):
         return _mapping_opened(left, right, ignore, include, config, on_path, inside=True)
-    if key_specs_given(ignore) or key_specs_given(include):
+    if key_specs_given(ignore) or include is not None:
         # a path that goes on into a value is followed through its fields, which for a mapping are its keys
-        left_fields, right_fields = _keyed(left, right), _keyed(right, left)
+        left_fields, right_fields = _keyed(left, right, config), _keyed(right, left, config)
         if left_fields is not None and right_fields is not None:
             return _mapping_opened(left_fields, right_fields, ignore, include, config, on_path, inside=True)
     return values_differ(left, right, config)
 
 
-def _keyed(value: object, beside: object) -> Any:
+def _keyed(value: object, beside: object, config: _CompareConfig | None = None) -> Any:
     """A mapping as what a key path reads it through, its keys, and anything else through its fields."""
     if mapping_shaped(value, check_values=False) and not issubclass(type(value), dict):
         return value
-    return as_fields(value, beside)
+    return as_fields(value, beside, config)
 
 
 def filtered_differs(
@@ -837,7 +962,19 @@ def filtered_differs(
 def _filtered_pair_differs(
     actual: object, expected: object, *, ignore: object, include: object, config: _CompareConfig | None, at_root: bool
 ) -> bool:
-    left, right = fields_pair(actual, expected)
+    if comparator_owns(actual, config):
+        return _node_decision(actual, expected, config) == "leaf"
+    left, right = fields_pair(actual, expected, config)
     if left is None or right is None:
-        return at_root or values_differ(actual, expected, config)
+        if at_root:
+            return True
+        decision = _node_decision(actual, expected, config)
+        if decision in ("strict", "unanswered") or (decision == "recurse" and config is not None):
+            return bool(_child_entries(actual, expected, _ROOT, descended_for=decision, config=config))
+        return decision != "equal"
     return mapping_differs(left, right, ignore=ignore, include=include, config=config)
+
+
+def comparator_owns(value: object, config: _CompareConfig | None, *, field: object = None) -> bool:
+    """Whether a comparator takes the value whole, before any key filter."""
+    return config is not None and _resolve_comparator(value, config, field=field) is not None
