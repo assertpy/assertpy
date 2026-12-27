@@ -285,19 +285,6 @@ paid = assert_that(order).satisfies(is_paid_order).value   # statically PaidOrde
     With **mypy 2.5.0**, the `dict[str, Any]` example above loses its narrowed type. Use mypy 2.4.1
     if you rely on this inference. The project's type checks exclude 2.5.0.
 
-    **PyCharm does not yet solve type variables through `TypeIs`.** There the result stays the
-    un-narrowed type, and reading a narrowed-only member reports a false *Unresolved attribute
-    reference*. It is tracked upstream in
-    [JetBrains PY-89124](https://youtrack.jetbrains.com/issue/PY-89124). When that ships, the narrowing
-    lights up in PyCharm with no change here.
-
-    Until then, on PyCharm:
-
-    - prefer `is_instance_of()` for class narrowing (which PyCharm *does* narrow)
-    - treat `satisfies()`-based refinement narrowing as advanced / checker-dependent
-    - don't disable the *Unresolved attribute reference* inspection to work around it, since it is a
-      core check. Scope any workaround to the specific line.
-
 ### Contract narrowing with assert_conforms
 
 `is_instance_of()` narrows a value that is *already* an instance. `assert_conforms()` **validates a raw

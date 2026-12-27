@@ -2205,7 +2205,6 @@ class AssertionBuilder(
         def single(self) -> Any:  # overload impl stub, never executed
             ...
 
-        # a `TypeIs` predicate narrows the chain; PyCharm does not solve TypeVars through it yet (PY-89124)
         @overload
         def satisfies(self, matcher: Callable[[Any], TypeIs[_U]]) -> AssertionBuilder[_U]: ...
         @overload

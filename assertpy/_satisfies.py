@@ -298,10 +298,9 @@ class SatisfiesMixin(_MixinBase):
 
                 assert_that(42).satisfies(lambda x: x % 2 == 0)
 
-            When the callable is typed with ``TypeIs`` it also *narrows* the chain to the guarded type
-            (refinement narrowing), so ``.value`` hands the value back typed - see
-            [Type Safety](../concepts/type-safety.md#refinement-narrowing-with-a-typeis-predicate-advanced) for
-            checker support (advanced; not yet in PyCharm).
+            A predicate annotated with ``TypeIs[T]`` narrows the type of ``.value`` to ``T``.
+            See [Refinement narrowing](../concepts/type-safety.md#refinement-narrowing-with-a-typeis-predicate-advanced)
+            for examples and type checker support.
 
         Returns:
             AssertionBuilder: returns this instance to chain to the next assertion
